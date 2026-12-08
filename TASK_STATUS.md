@@ -1,0 +1,20 @@
+# 任务状态表
+
+更新：2026-12-07。本表是唯一任务状态来源。TODO 未启动；IN_PROGRESS 执行中；REVIEW 有剩余验收；DONE 全验收有证据；BLOCKED 已启动且被明确条件阻挡。没有启动的任务不因预期依赖标 BLOCKED。
+
+| ID | 任务 | 状态 | 依赖 | 验收入口 | 证据 | 剩余项 |
+| --- | --- | --- | --- | --- | --- | --- |
+| T001 | 注册、登录和受保护页面 | DONE | Q01—Q04 已确认；真实 MySQL 8.4.9 | [契约](docs/contracts/T001-account-slice.md) | [A1—A8 本地证据](docs/evidence/T001-2026-12-07.md) | 本切片无；用户验收和 G1 不计入 T001 |
+| T002 | 授权图片上传与持久预览 | TODO | T001、Q05 | [计划](DEVELOPMENT_PLAN.md#t002) | 无，未执行 | MySQL/MinIO、解码和隔离 |
+| T003 | 显式模拟生成到舞台阅读 | TODO | T002、Q06 | [计划](DEVELOPMENT_PLAN.md#t003) | 无，未执行 | 队列、阶段、阅读器 |
+| T004 | 恢复、重生成、历史与完整删除 | TODO | T003、Q06/Q07 | [计划](DEVELOPMENT_PLAN.md#t004) | 无，未执行 | 重启/删除竞态/清理 |
+| T005 | 结构化规划、检查与局部修正 | TODO | T003、Q09 | [计划](DEVELOPMENT_PLAN.md#t005) | 无，未执行 | 状态与修正验证 |
+| T006 | 模型服务与视觉能力调查 | TODO | 基线；建议 T002 后尽早 | [计划](DEVELOPMENT_PLAN.md#t006) | 无，未执行 | 候选/政策/成本/能力证据 |
+| T007 | DeepSeek 真实文本与检查 | TODO | T005/T006、Q08/Q09、凭据预算 | [计划](DEVELOPMENT_PLAN.md#t007) | 无，未执行 | 无 Key，不真实调用 |
+| T008 | 真实图片理解与特征卡 | TODO | T002/T006、Q08、凭据预算 | [计划](DEVELOPMENT_PLAN.md#t008) | 无，未执行 | 服务未选定 |
+| T009 | 参考角色图、背景与事件图 | TODO | T003/T006/T008、Q08、凭据预算 | [计划](DEVELOPMENT_PLAN.md#t009) | 无，未执行 | 视觉能力未实测 |
+| T010 | 真实闭环与性能成本试验 | TODO | T004/T007/T008/T009 | [计划](DEVELOPMENT_PLAN.md#t010) | 无，未执行 | 端到端数据/阈值 |
+| T011 | 对照实验与盲评 | TODO | T010、Q10、素材/预算/评价者 | [计划](DEVELOPMENT_PLAN.md#t011) | 无，未执行 | 正式实验未进行 |
+| T012 | 最终兼容、安全与部署验收 | TODO | T001—T011 | [计划](DEVELOPMENT_PLAN.md#t012) | 无，未执行 | 全部目标验收 |
+
+bootstrap 文档是本轮交付，不计业务 DONE。脚手架或文档创建不得将业务任务标 DONE。

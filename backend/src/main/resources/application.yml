@@ -1,0 +1,22 @@
+server:
+  address: 127.0.0.1
+  port: 8080
+  forward-headers-strategy: none
+  servlet:
+    session:
+      tracking-modes: cookie
+  error:
+    include-message: never
+    include-stacktrace: never
+spring:
+  datasource:
+    url: ${YYY_DB_URL}
+    username: ${YYY_DB_USER}
+    password: ${YYY_DB_PASSWORD}
+  session:
+    timeout: 30m
+    jdbc:
+      initialize-schema: never
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true

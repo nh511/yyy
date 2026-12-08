@@ -1,0 +1,169 @@
+package local.yyy.accounts;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.Map;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+class AccountsIT {
+    private static ServletWebServerApplicationContext app;
+    private int port;
+    private JdbcTemplate db;
+    private ObjectMapper json;
+    private static HttpClient http;
+    private static final String REGISTER = "/api/auth/register", LOGIN = "/api/auth/login", LOGOUT = "/api/auth/logout", ME = "/api/me";
+    private static final String PASS = UUID.randomUUID().toString();
+    private static String name() { return "it_" + UUID.randomUUID().toString().replace("-", "").substring(0, 22); }
+
+    @BeforeAll static void start() {
+        String url = System.getenv("YYY_TEST_DB_URL");
+        if (url == null || !url.matches("jdbc:mysql://127\\.0\\.0\\.1:3307/yyy_t001_test(?:\\?.*)?")) {
+            throw new IllegalStateException("The integration test requires the dedicated loopback MySQL test database.");
+        }
+        app = (ServletWebServerApplicationContext) SpringApplication.run(AccountsApplication.class,
+            "--server.port=0", "--spring.datasource.url=${YYY_TEST_DB_URL}",
+            "--spring.datasource.username=${YYY_TEST_DB_USER}", "--spring.datasource.password=${YYY_TEST_DB_PASSWORD}");
+        http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    }
+
+    @AfterAll static void stop() {
+        if (http != null) http.close();
+        if (app != null) app.close();
+    }
+
+    @BeforeEach void bind() {
+        port = app.getWebServer().getPort();
+        db = app.getBean(JdbcTemplate.class);
+        json = app.getBean(ObjectMapper.class);
+    }
+
+    @Test void mysqlMigrationsAndRegistration() throws Exception {
+        assertThat(db.queryForObject("SELECT DATABASE()", String.class)).isEqualTo("yyy_t001_test");
+        assertThat(db.queryForObject("SELECT VERSION()", String.class)).startsWith("8.4.");
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM flyway_schema_history WHERE success AND version IN ('1','2')", Integer.class)).isEqualTo(2);
+        String username = name();
+        var registered = write(REGISTER, "  " + username.toUpperCase(java.util.Locale.ROOT) + " ", PASS, null);
+        assertThat(registered.statusCode()).isEqualTo(201);
+        assertThat(read(registered).at("/user/username").asText()).isEqualTo(username);
+        assertThat(read(registered).at("/user").size()).isEqualTo(2);
+        assertThat(cookie(registered, "YYY_SESSION")).isNull();
+        assertThat(write(REGISTER, username, PASS, null).statusCode()).isEqualTo(409);
+        assertThat(read(write(REGISTER, "no", "tiny", null)).get("code").asText()).isEqualTo("INVALID_INPUT");
+        String hash = db.queryForObject("SELECT password_hash FROM users WHERE username = ?", String.class, username);
+        assertThat(hash).startsWith("$2a$12$").isNotEqualTo(PASS);
+        assertThat(new Credentials().matches(PASS, hash)).isTrue();
+        assertThat(registered.body()).doesNotContain(hash, PASS);
+        assertThat(write(LOGIN, username, PASS, null).statusCode()).isEqualTo(200);
+    }
+
+    @Test void identitiesRefreshRotationLogoutAndNoTrustInClientId() throws Exception {
+        assertThat(get(ME, null).statusCode()).isEqualTo(401);
+        String a = name(), b = name();
+        String first = userSession(a), second = userSession(b);
+        long firstId = read(get(ME, first)).at("/user/id").asLong();
+        assertThat(read(get(ME + "?id=" + firstId + "&username=" + a, second)).at("/user/username").asText()).isEqualTo(b);
+        assertThat(read(get(ME, first)).at("/user/username").asText()).isEqualTo(a);
+        var changed = write(LOGIN, b, PASS, first);
+        String rotated = cookie(changed, "YYY_SESSION");
+        assertThat(rotated).isNotNull().isNotEqualTo(first).isNotEqualTo(second);
+        assertThat(get(ME, first).statusCode()).isEqualTo(401);
+        assertThat(read(get(ME, rotated)).at("/user/username").asText()).isEqualTo(b);
+        assertThat(write(LOGOUT, null, null, rotated).statusCode()).isEqualTo(204);
+        assertThat(get(ME, rotated).statusCode()).isEqualTo(401);
+        assertThat(write(LOGOUT, null, null, rotated).statusCode()).isEqualTo(204);
+        assertThat(get(ME, second).statusCode()).isEqualTo(200);
+    }
+
+    @Test void enforcesExpiryAndCookieAttributes() throws Exception {
+        String a = name();
+        assertThat(write(REGISTER, a, PASS, null).statusCode()).isEqualTo(201);
+        var loggedIn = write(LOGIN, a, PASS, null);
+        String session = cookie(loggedIn, "YYY_SESSION");
+        String setCookie = loggedIn.headers().allValues("Set-Cookie").stream().filter(s -> s.startsWith("YYY_SESSION=")).findFirst().orElseThrow();
+        assertThat(setCookie).contains("Path=/", "HttpOnly", "SameSite=Lax").doesNotContain("Max-Age=", "Expires=", "Domain=", "Secure");
+        assertThat(get(ME, session).headers().firstValue("Cache-Control").orElseThrow()).contains("no-store");
+        assertThat(db.queryForObject("SELECT MAX_INACTIVE_INTERVAL FROM SPRING_SESSION WHERE SESSION_ID=?", Integer.class, sessionId(session))).isEqualTo(1800);
+        db.update("UPDATE SPRING_SESSION SET LAST_ACCESS_TIME=?, EXPIRY_TIME=? WHERE SESSION_ID=?", 0L, 0L, sessionId(session));
+        assertThat(get(ME, session).statusCode()).isEqualTo(401);
+        String absolute = cookie(write(LOGIN, a, PASS, null), "YYY_SESSION");
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var out = new java.io.ObjectOutputStream(bytes)) { out.writeObject(System.currentTimeMillis() - 28_801_000L); }
+        assertThat(db.update("UPDATE SPRING_SESSION_ATTRIBUTES SET ATTRIBUTE_BYTES=? WHERE ATTRIBUTE_NAME=? " +
+            "AND SESSION_PRIMARY_ID=(SELECT PRIMARY_ID FROM SPRING_SESSION WHERE SESSION_ID=?)", bytes.toByteArray(), AccountSecurity.LOGIN_TIME, sessionId(absolute))).isOne();
+        assertThat(get(ME, absolute).statusCode()).isEqualTo(401);
+    }
+
+    @Test void blocksCsrfAndForeignOrigins() throws Exception {
+        String token = cookie(get("/api/auth/csrf", null), "XSRF-TOKEN");
+        String body = json.writeValueAsString(Map.of("username", name(), "password", PASS));
+        assertThat(request(REGISTER, "POST", body, token, null, null).statusCode()).isEqualTo(403);
+        assertThat(request(REGISTER, "POST", body, token, "invalid", null).statusCode()).isEqualTo(403);
+        var foreign = request(REGISTER, "POST", body, token, token.substring(token.indexOf('=') + 1), "http://foreign.invalid");
+        assertThat(foreign.statusCode()).isEqualTo(403);
+        assertThat(foreign.headers().firstValue("Access-Control-Allow-Origin")).isEmpty();
+        var preflight = http.send(HttpRequest.newBuilder(URI.create(base() + REGISTER)).timeout(Duration.ofSeconds(5))
+            .header("Origin", "http://foreign.invalid").header("Access-Control-Request-Method", "POST")
+            .method("OPTIONS", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(preflight.statusCode()).isEqualTo(403);
+        assertThat(preflight.headers().firstValue("Access-Control-Allow-Credentials")).isEmpty();
+    }
+
+    @Test void uniformFailuresAndRealLoginRateLimit() throws Exception {
+        String a = name();
+        assertThat(write(REGISTER, a, PASS, null).statusCode()).isEqualTo(201);
+        var unknown = write(LOGIN, name(), PASS, null);
+        for (int i = 0; i < 5; i++) {
+            var bad = write(LOGIN, a, UUID.randomUUID().toString(), null);
+            assertThat(bad.statusCode()).isEqualTo(401);
+            assertThat(bad.body()).isEqualTo(unknown.body());
+        }
+        assertThat(write(LOGIN, a, PASS, null).statusCode()).isEqualTo(429);
+    }
+
+    private String userSession(String name) throws Exception {
+        assertThat(write(REGISTER, name, PASS, null).statusCode()).isEqualTo(201);
+        var result = write(LOGIN, name, PASS, null);
+        assertThat(result.statusCode()).isEqualTo(200);
+        return cookie(result, "YYY_SESSION");
+    }
+
+    private static String sessionId(String cookie) {
+        return new String(Base64.getDecoder().decode(cookie.substring(cookie.indexOf('=') + 1)), StandardCharsets.UTF_8);
+    }
+    private String base() { return "http://127.0.0.1:" + port; }
+    private JsonNode read(HttpResponse<String> response) throws IOException { return json.readTree(response.body()); }
+    private static String cookie(HttpResponse<String> response, String name) {
+        return response.headers().allValues("Set-Cookie").stream().filter(c -> c.startsWith(name + "=")).map(c -> c.split(";", 2)[0]).findFirst().orElse(null);
+    }
+    private HttpResponse<String> get(String path, String session) throws Exception { return request(path, "GET", null, session, null, null); }
+    private HttpResponse<String> write(String path, String username, String password, String session) throws Exception {
+        String csrf = cookie(get("/api/auth/csrf", session), "XSRF-TOKEN");
+        String cookies = session == null ? csrf : session + "; " + csrf;
+        String body = username == null ? null : json.writeValueAsString(Map.of("username", username, "password", password));
+        return request(path, "POST", body, cookies, csrf.substring(csrf.indexOf('=') + 1), "http://127.0.0.1:5173");
+    }
+    private HttpResponse<String> request(String path, String method, String body, String cookie, String csrf, String origin) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create(base() + path)).timeout(Duration.ofSeconds(5));
+        if (body != null) request.header("Content-Type", "application/json");
+        if (cookie != null) request.header("Cookie", cookie);
+        if (csrf != null) request.header("X-XSRF-TOKEN", csrf);
+        if (origin != null) request.header("Origin", origin);
+        return http.send(request.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+}

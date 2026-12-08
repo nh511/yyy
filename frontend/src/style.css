@@ -1,0 +1,35 @@
+:root { font-family: system-ui, "Microsoft YaHei", sans-serif; color: #1d2c2a; background: #f6f7f3; font-synthesis: none; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+.masthead { display: flex; justify-content: space-between; align-items: center; min-height: 68px; gap: 12px; padding: 12px clamp(16px, 6vw, 88px); border-bottom: 1px solid #d8e1db; background: #fbfcf8; }
+.brand { font-size: 21px; font-weight: 750; display: flex; gap: 10px; align-items: center; }
+.brand svg { color: #24665b; }
+.edition { font-size: 13px; color: #46605a; }
+.content { width: min(100% - 32px, 416px); margin: clamp(54px, 12vh, 130px) auto 60px; }
+.eyebrow { margin: 0 0 9px; color: #24665b; font-size: 14px; font-weight: 700; }
+h1 { font-size: 36px; line-height: 1.25; margin: 0 0 28px; }
+form { display: grid; gap: 8px; }
+label { margin-top: 6px; font-size: 14px; font-weight: 650; }
+input { width: 100%; min-width: 0; min-height: 46px; border: 1px solid #849a91; border-radius: 6px; background: #fff; color: inherit; padding: 10px 12px; font: inherit; }
+input:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid #98602e; outline-offset: 3px; }
+.password-row { position: relative; }
+.password-row input { padding-right: 48px; }
+button { font: inherit; font-weight: 650; cursor: pointer; border-radius: 6px; }
+button:disabled { opacity: .65; cursor: wait; }
+.reveal { display: grid; place-items: center; position: absolute; right: 3px; top: 3px; width: 40px; height: 40px; padding: 0; border: 0; background: transparent; color: #3b5149; }
+.reveal:hover { background: #edf3ef; }
+.primary, .secondary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 16px; min-height: 44px; border: 1px solid #24665b; }
+.primary { margin-top: 12px; background: #24665b; color: #fff; }
+.primary:hover { background: #1b564d; }
+.secondary { color: #24665b; background: transparent; }
+.secondary:hover { background: #e7eee9; }
+.hint, .alternate, .error, .notice { font-size: 14px; line-height: 1.55; }
+.hint { margin: 0; color: #46605a; }
+.alternate { margin: 22px 0 0; }
+.alternate a { margin-left: 4px; color: #215f54; font-weight: 700; text-underline-offset: 3px; }
+.error, .notice { padding: 8px 12px; margin: 6px 0 0; border-left: 3px solid; }
+.error { color: #842f2a; background: #faeae7; }
+.notice { color: #215f54; background: #e7eee9; }
+.identity { border-block: 1px solid #d8e1db; margin: 0 0 24px; padding: 16px 0; }
+.identity dt { color: #46605a; font-size: 14px; }
+.identity dd { margin: 5px 0 0; font-size: 22px; font-weight: 700; overflow-wrap: anywhere; }
