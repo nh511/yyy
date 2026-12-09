@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { BookOpen, LogIn, LogOut, UserPlus, Eye, EyeOff, UploadCloud } from 'lucide-vue-next'
+import MockStage from './MockStage.vue'
 
 const route = ref(location.pathname)
 const user = ref(null)
@@ -161,7 +162,7 @@ onUnmounted(() => window.removeEventListener('popstate', onBack))
 
 <template>
   <header class="masthead"><div class="brand"><BookOpen :size="22" aria-hidden="true" />幕间</div><span class="edition">本地工作台</span></header>
-  <main class="content" :aria-busy="checking || busy">
+  <main class="content" :class="{ workspace: route === '/app' }" :aria-busy="checking || busy">
     <p v-if="checking" role="status">正在验证登录状态…</p>
     <template v-else-if="route === '/app'">
       <p class="eyebrow">账号</p>
@@ -186,6 +187,7 @@ onUnmounted(() => window.removeEventListener('popstate', onBack))
           </div>
           <p v-else class="hint">还没有保存的图片。</p>
         </section>
+        <MockStage :uploads="uploads" :call="call" @session-expired="checkRoute" />
         <button class="secondary" :disabled="busy || uploadBusy" @click="logout"><LogOut :size="17" aria-hidden="true" />退出登录</button>
       </template>
       <template v-else><h1>登录状态</h1><button class="secondary" @click="checkRoute">重试</button></template>

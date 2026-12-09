@@ -13,6 +13,8 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
+import java.util.List;
+import java.util.concurrent.Executors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.AfterAll;
@@ -156,6 +158,76 @@ class AccountsIT {
             assertThat(read(response).get("code").asText()).isEqualTo("INVALID_IMAGE");
         }
         assertThat(db.queryForObject("SELECT COUNT(*) FROM uploads WHERE owner_user_id=?", Integer.class, owner)).isZero();
+    }
+
+    @Test void mockQueuePersistsStagesAndIsolatesOwners() throws Exception {
+        String a = userSession(name()), b = userSession(name());
+        String csrfA = cookie(get("/api/auth/csrf", a), "XSRF-TOKEN");
+        String csrfB = cookie(get("/api/auth/csrf", b), "XSRF-TOKEN");
+        String tokenA = csrfA.substring(csrfA.indexOf('=') + 1), tokenB = csrfB.substring(csrfB.indexOf('=') + 1);
+        assertThat(System.getenv("YYY_STORAGE_BUCKET")).isEqualTo("yyy-uploads-test");
+        var originalA = multipart(a + "; " + csrfA, tokenA, "image/png", UploadCompensationIT.PNG);
+        var originalB = multipart(b + "; " + csrfB, tokenB, "image/png", UploadCompensationIT.PNG);
+        assertThat(originalA.statusCode()).isEqualTo(201);
+        assertThat(originalB.statusCode()).isEqualTo(201);
+        String uploadA = read(originalA).at("/upload/id").asText(), uploadB = read(originalB).at("/upload/id").asText();
+        long ownerA = read(get(ME, a)).at("/user/id").asLong();
+        String path = "/api/generation";
+        String dataA = json.writeValueAsString(Map.of("uploadId", uploadA, "mode", "MOCK"));
+        String dataB = json.writeValueAsString(Map.of("uploadId", uploadB, "mode", "MOCK"));
+        assertThat(get(path, null).statusCode()).isEqualTo(401);
+        assertThat(request(path, "POST", dataA, a + "; " + csrfA, null, null).statusCode()).isEqualTo(403);
+        assertThat(request(path, "POST", dataA, b + "; " + csrfB, tokenB, null).statusCode()).isEqualTo(404);
+        assertThat(request(path, "POST", dataA.replace("MOCK", "REAL"), a + "; " + csrfA, tokenA, null).statusCode()).isEqualTo(400);
+
+        // Occupy the database slot using only a test-owned fixture, to inspect queued state without a timing race.
+        String hold = UUID.randomUUID().toString();
+        db.update("""
+            INSERT INTO generation_jobs (id,owner_user_id,upload_id,mode,template_version,status,current_stage,active_slot)
+            VALUES (?,?,?,'MOCK','test-slot','RUNNING','ANALYSIS','ACTIVE')
+            """, hold, ownerA, uploadA);
+        String idA, idB;
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = threads.submit(() -> request(path, "POST", dataA, a + "; " + csrfA, tokenA, null));
+            var duplicate = threads.submit(() -> request(path, "POST", dataA, a + "; " + csrfA, tokenA, null));
+            var second = threads.submit(() -> request(path, "POST", dataB, b + "; " + csrfB, tokenB, null));
+            var firstReply = first.get();
+            var duplicateReply = duplicate.get();
+            var secondReply = second.get();
+            assertThat(List.of(firstReply.statusCode(), duplicateReply.statusCode())).containsExactlyInAnyOrder(202, 200);
+            assertThat(secondReply.statusCode()).isEqualTo(202);
+            idA = read(firstReply).at("/job/id").asText();
+            idB = read(secondReply).at("/job/id").asText();
+            assertThat(read(duplicateReply).at("/job/id").asText()).isEqualTo(idA);
+            assertThat(read(get(path, b)).get(0).path("id").asText()).isEqualTo(idB);
+            assertThat(read(get(path, b)).get(0).path("status").asText()).isEqualTo("QUEUED");
+            assertThat(get(path + "/" + idA + "/story", a).statusCode()).isEqualTo(409);
+            assertThat(get(path + "/" + idA + "/assets/forest", a).statusCode()).isEqualTo(404);
+            assertThat(get(path + "/" + idA + "/story", b).statusCode()).isEqualTo(404);
+            assertThat(db.queryForList("SELECT status FROM generation_jobs WHERE id IN (?,?,?) ORDER BY status", String.class, hold, idA, idB))
+                .containsExactly("QUEUED", "QUEUED", "RUNNING");
+        } finally {
+            db.update("DELETE FROM generation_jobs WHERE id=? AND template_version='test-slot'", hold);
+        }
+        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (System.nanoTime() < deadline && db.queryForObject("SELECT COUNT(*) FROM generation_stories WHERE job_id IN (?,?)", Integer.class, idA, idB) != 2) {
+            Thread.sleep(60);
+        }
+        var ordered = db.queryForList("SELECT id FROM generation_jobs WHERE id IN (?,?) ORDER BY created_at,id", String.class, idA, idB);
+        assertThat(ordered).hasSize(2);
+        assertThat(db.queryForObject("""
+            SELECT COUNT(*) FROM generation_stage_results a JOIN generation_stage_results b ON a.completed_at < b.completed_at
+            WHERE a.job_id=? AND a.stage='READY' AND b.job_id=? AND b.stage='ANALYSIS'
+            """, Integer.class, ordered.get(0), ordered.get(1))).isOne();
+        assertThat(db.queryForList("SELECT stage FROM generation_stage_results WHERE job_id=? ORDER BY completed_at", String.class, idA))
+            .containsExactly("ANALYSIS", "FEATURE_CARD", "PLAN", "SCRIPT", "QUALITY", "VISUALS", "READY");
+        assertThat(db.queryForObject("SELECT JSON_UNQUOTE(JSON_EXTRACT(result_json,'$.data.imageAnalyzed')) FROM generation_stage_results WHERE job_id=? AND stage='ANALYSIS'", String.class, idA)).isEqualTo("false");
+        var published = get(path + "/" + idA + "/story", a);
+        assertThat(published.statusCode()).isEqualTo(200);
+        assertThat(read(published).path("scenes").size()).isEqualTo(6);
+        assertThat(get(path + "/" + idA + "/assets/starfire", a).statusCode()).isEqualTo(200);
+        assertThat(get(path + "/" + idA + "/assets/starfire", b).statusCode()).isEqualTo(404);
+        assertThat(get(path + "/" + idA + "/assets/unknown", a).statusCode()).isEqualTo(404);
     }
 
     private HttpResponse<String> multipart(String cookies, String token, String mime, byte[]... files) throws Exception {

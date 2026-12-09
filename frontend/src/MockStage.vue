@@ -1,0 +1,159 @@
+<script setup>
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { ArrowLeft, ChevronRight, Play, RefreshCw } from 'lucide-vue-next'
+
+const props = defineProps({ uploads: { type: Array, required: true }, call: { type: Function, required: true } })
+const emit = defineEmits(['session-expired'])
+const jobs = ref([])
+const uploadId = ref('')
+const busy = ref(false)
+const error = ref('')
+const story = ref(null)
+const readingId = ref('')
+const sceneIndex = ref(0)
+const lineIndex = ref(0)
+const missing = ref({})
+const stageNames = { ANALYSIS: '图片元数据', FEATURE_CARD: '示例特征卡', PLAN: '剧情规划', SCRIPT: '场景剧本', QUALITY: '结构检查', VISUALS: '示例图', READY: '阅读准备' }
+const statusNames = { QUEUED: '排队中', RUNNING: '生成中', FAILED: '生成失败', SUCCEEDED: '已完成' }
+const choices = computed(() => props.uploads.filter(upload => !jobs.value.some(job => job.uploadId === upload.id)))
+const selected = computed(() => choices.value.find(item => item.id === uploadId.value)?.id ?? choices.value[0]?.id ?? '')
+const scene = computed(() => story.value?.scenes[sceneIndex.value])
+const line = computed(() => scene.value?.lines[lineIndex.value])
+const ended = computed(() => scene.value && sceneIndex.value === story.value.scenes.length - 1 && lineIndex.value === scene.value.lines.length - 1)
+let timer, disposed = false, loading = false
+
+function showError(e) {
+  if (e.status === 401) emit('session-expired')
+  else error.value = e.message
+}
+
+async function refresh() {
+  if (disposed || loading) return
+  clearTimeout(timer)
+  loading = true
+  try {
+    const items = await props.call('/generation')
+    if (disposed) return
+    jobs.value = items
+    error.value = ''
+    if (items.some(item => ['QUEUED', 'RUNNING'].includes(item.status))) timer = setTimeout(refresh, 400)
+  } catch (e) { if (!disposed) showError(e) }
+  finally { loading = false }
+}
+
+async function generate() {
+  if (busy.value || !selected.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const { job } = await props.call('/generation', { uploadId: selected.value, mode: 'MOCK' }, 'POST')
+    if (disposed) return
+    jobs.value = [job, ...jobs.value.filter(item => item.id !== job.id)]
+    clearTimeout(timer)
+    timer = setTimeout(refresh, 400)
+  } catch (e) { if (!disposed) showError(e) }
+  finally { busy.value = false }
+}
+
+async function open(job) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const result = await props.call(`/generation/${job.id}/story`)
+    if (disposed) return
+    readingId.value = job.id
+    jump(0)
+    story.value = result
+  } catch (e) { if (!disposed) showError(e) }
+  finally { busy.value = false }
+}
+
+function jump(index) { sceneIndex.value = index; lineIndex.value = 0; missing.value = {} }
+function advance() {
+  if (lineIndex.value + 1 < scene.value.lines.length) lineIndex.value++
+  else if (!ended.value) jump(sceneIndex.value + 1)
+}
+function asset(key) { return `/api/generation/${readingId.value}/assets/${encodeURIComponent(key)}` }
+onMounted(refresh)
+onUnmounted(() => { disposed = true; clearTimeout(timer) })
+</script>
+
+<template>
+  <section class="mock-section" aria-labelledby="mock-title">
+    <div class="mock-toolbar">
+      <h2 id="mock-title">{{ story ? story.title : '模拟生成' }}</h2>
+      <span class="mock-badge">{{ story ? '模拟作品' : '模拟模式' }}</span>
+    </div>
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <template v-if="!story">
+      <p class="hint">使用固定的示例图文，不分析原图，也不调用模型。</p>
+      <form v-if="choices.length" class="mock-form" @submit.prevent="generate">
+        <label for="mock-source">作品来源</label>
+        <select id="mock-source" :value="selected" @change="uploadId = $event.target.value">
+          <option v-for="item in choices" :key="item.id" :value="item.id">{{ item.filename }}</option>
+        </select>
+        <button class="primary" :disabled="busy"><Play :size="17" aria-hidden="true" />生成模拟故事</button>
+      </form>
+      <div class="mock-toolbar queue-heading">
+        <h3>生成进度</h3>
+        <button type="button" class="secondary" aria-label="刷新生成进度" title="刷新生成进度" @click="refresh"><RefreshCw :size="17" aria-hidden="true" /></button>
+      </div>
+      <p v-if="!jobs.length" class="hint">暂无任务。</p>
+      <article v-for="job in jobs" :key="job.id" class="mock-job" :data-status="job.status">
+        <strong>{{ uploads.find(item => item.id === job.uploadId)?.filename ?? '模拟故事' }}</strong>
+        <p>{{ statusNames[job.status] }} · {{ stageNames[job.stage] }} · {{ job.completedStages }}/7</p>
+        <progress :value="job.completedStages" max="7" aria-label="模拟生成阶段"></progress>
+        <p v-if="job.errorCode" class="error">{{ job.errorCode === 'MOCK_CONTRACT_FAILED' ? '示例内容未通过结构检查，未发布作品。' : '模拟生成未完成，未发布作品。' }}</p>
+        <button v-if="job.status === 'SUCCEEDED'" class="secondary" :disabled="busy" @click="open(job)"><Play :size="17" aria-hidden="true" />进入舞台</button>
+      </article>
+    </template>
+    <template v-else>
+      <div class="mock-toolbar reader-nav">
+        <button class="secondary" @click="story = null"><ArrowLeft :size="17" aria-hidden="true" />返回作品</button>
+        <label for="mock-scene">场景</label>
+        <select id="mock-scene" :value="sceneIndex" @change="jump(Number($event.target.value))">
+          <option v-for="(item, index) in story.scenes" :key="item.id" :value="index">{{ index + 1 }}. {{ item.title }}</option>
+        </select>
+      </div>
+      <section :key="scene.id" class="mock-stage" aria-label="故事舞台">
+        <div class="mock-visual">
+          <img v-if="!missing.backdrop" class="mock-backdrop" :src="asset(scene.event ?? scene.background)" :alt="scene.event ? '关键事件示例图' : ''" @error="missing.backdrop = true" />
+          <img v-if="!missing.character" class="mock-character" :src="asset(scene.character)" :alt="story.character.name" @error="missing.character = true" />
+          <p v-if="missing.backdrop || missing.character" class="mock-missing" role="status">舞台图片暂不可用，仍可继续阅读。</p>
+        </div>
+        <div class="mock-dialogue">
+          <p class="mock-scene-title">第 {{ sceneIndex + 1 }} / {{ story.scenes.length }} 场 · {{ scene.title }}</p>
+          <div aria-live="polite"><strong>{{ line.speaker }}</strong><p>{{ line.text }}</p></div>
+          <button v-if="!ended" class="primary" @click="advance">继续<ChevronRight :size="17" aria-hidden="true" /></button>
+          <p v-else class="mock-ending">故事结束</p>
+        </div>
+      </section>
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.mock-section { margin: 28px 0; }
+.mock-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.mock-toolbar h2, .mock-toolbar h3 { margin: 0; }
+.mock-section > .hint { margin: 8px 0; }
+.mock-badge { padding: 4px 9px; background: #e7eee9; color: #215f54; font-size: 13px; font-weight: 700; }
+.mock-form { margin-top: 12px; max-width: 416px; }
+.mock-section select { min-width: 0; max-width: 100%; min-height: 44px; padding: 6px 10px; font: inherit; border: 1px solid #849a91; border-radius: 6px; background: white; }
+.reader-nav select { flex: 1 1 120px; width: 0; }
+.queue-heading, .reader-nav { margin: 20px 0 12px; }
+.mock-job { border-top: 1px solid #d8e1db; padding: 12px 0; overflow-wrap: anywhere; }
+.mock-job p { margin: 6px 0; }
+.mock-job progress { display: block; max-width: 100%; margin-bottom: 10px; accent-color: #24665b; }
+.mock-stage { border: 1px solid #243d42; background: #172a32; color: #fff; }
+.mock-visual { position: relative; display: grid; place-items: center; width: 100%; min-height: 160px; aspect-ratio: 2.45; overflow: hidden; }
+.mock-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.mock-character { position: absolute; inset-block: 7%; height: 86%; max-width: 48%; object-fit: contain; filter: drop-shadow(0 10px 16px #132525); }
+.mock-missing { position: absolute; inset: auto 8px 8px; margin: 0; padding: 8px; background: #172a32; }
+.mock-dialogue { padding: 16px; background: #202d29; }
+.mock-scene-title, .mock-ending { color: #f6d89b; font-weight: 700; }
+.mock-scene-title { margin: 0 0 12px; }
+.mock-dialogue p { overflow-wrap: anywhere; line-height: 1.55; }
+.mock-dialogue .primary { margin: 0; }
+</style>

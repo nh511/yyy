@@ -6,6 +6,7 @@ body { margin: 0; }
 .brand svg { color: #24665b; }
 .edition { font-size: 13px; color: #46605a; }
 .content { width: min(100% - 32px, 416px); margin: clamp(54px, 12vh, 130px) auto 60px; }
+.content.workspace { width: min(100% - 32px, 820px); margin-top: clamp(24px, 6vh, 64px); }
 .eyebrow { margin: 0 0 9px; color: #24665b; font-size: 14px; font-weight: 700; }
 h1 { font-size: 36px; line-height: 1.25; margin: 0 0 28px; }
 form { display: grid; gap: 8px; }
