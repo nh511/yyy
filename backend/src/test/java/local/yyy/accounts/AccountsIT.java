@@ -228,6 +228,18 @@ class AccountsIT {
         assertThat(get(path + "/" + idA + "/assets/starfire", a).statusCode()).isEqualTo(200);
         assertThat(get(path + "/" + idA + "/assets/starfire", b).statusCode()).isEqualTo(404);
         assertThat(get(path + "/" + idA + "/assets/unknown", a).statusCode()).isEqualTo(404);
+        String quality = path + "/" + idA + "/quality";
+        var report = get(quality, a);
+        assertThat(report.statusCode()).isEqualTo(200);
+        assertThat(report.headers().firstValue("Cache-Control")).contains("no-store");
+        assertThat(read(report).path("status").asText()).isEqualTo("PASSED");
+        assertThat(read(report).at("/reports/0/type").asText()).isEqualTo("RULE_CHECK");
+        assertThat(read(report).at("/reports/1/type").asText()).isEqualTo("MOCK_SEMANTIC_CHECK");
+        assertThat(get(quality, b).statusCode()).isEqualTo(404);
+        String correction = quality + "-corrections", body = "{\"checkNumber\":2,\"issueCodes\":[\"MISSING_TITLE\"]}";
+        assertThat(request(correction, "POST", body, a + "; " + csrfA, null, null).statusCode()).isEqualTo(403);
+        assertThat(request(correction, "POST", body, b + "; " + csrfB, tokenB, null).statusCode()).isEqualTo(404);
+        assertThat(request(correction, "POST", body, a + "; " + csrfA, tokenA, null).statusCode()).isEqualTo(409);
     }
 
     @Test void lifecycleHttpPreservesPublishedVersionsAndFencesOtherOwners() throws Exception {

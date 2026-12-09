@@ -75,6 +75,11 @@ test('two accounts get isolated persisted mock stories and can read six scenes t
 
     await pageA.reload()
     await expect(pageA.locator('.mock-job').first()).toHaveAttribute('data-status', 'SUCCEEDED')
+    await expect(pageA.getByText('质量：MOCK 检查已通过 · 修正 0/2')).toBeVisible()
+    await pageA.getByRole('button', { name: '查看质量报告' }).click()
+    const report = pageA.getByRole('region', { name: '质量报告' })
+    await expect(report.getByText('规则检查')).toBeVisible()
+    await expect(report.getByText('MOCK 语义检查')).toBeVisible()
     await pageA.getByRole('button', { name: '进入舞台' }).click()
     await expect(pageA.locator('.mock-stage')).toBeVisible()
     await expect(pageA.locator('.mock-scene-title')).toContainText('雾中来信')
@@ -109,6 +114,39 @@ test('two accounts get isolated persisted mock stories and can read six scenes t
     await contextA.close()
     await contextB.close()
   }
+})
+
+test('fixed quality API responses keep failed versions unreadable and show the correction limit', async ({ page }) => {
+  await registerAndLogin(page, `quality_${randomBytes(5).toString('hex')}`)
+  const id = '01234567-89ab-cdef-0123-456789abcdef'
+  const issue = { code: 'MISSING_TITLE', path: '/story/title', message: '缺少作品标题', correctable: true }
+  let count = 1
+  const failed = () => ({ id, mode: 'MOCK', status: 'FAILED', stage: 'QUALITY', completedStages: 5, errorCode: 'QUALITY_NOT_MET', versionNumber: 1, attemptNumber: 1, qualityStatus: 'QUALITY_NOT_MET', qualityCorrectionCount: count })
+  await page.route('**/api/generation', route => route.fulfill({ json: [failed()] }))
+  await page.route(`**/api/generation/${id}/quality`, route => route.fulfill({ json: {
+    status: 'QUALITY_NOT_MET', correctionCount: count, maxCorrections: 2, reports: [
+      { type: 'RULE_CHECK', source: 'MOCK', passed: false, checkNumber: 3 * count + 1, issues: count === 1 ? [issue] : [{ ...issue, message: '来源标记不匹配', correctable: false }] },
+      { type: 'MOCK_SEMANTIC_CHECK', source: 'MOCK', passed: true, checkNumber: 3 * count + 2, issues: [] },
+    ],
+  } }))
+  await page.route(`**/api/generation/${id}/quality-corrections`, route => {
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().postDataJSON()).toEqual({ checkNumber: 5, issueCodes: ['MISSING_TITLE'] })
+    count = 2
+    return route.fulfill({ json: { job: failed() } })
+  })
+  await page.reload()
+  await expect(page.getByText('质量：QUALITY_NOT_MET，未发布 · 修正 1/2')).toBeVisible()
+  await expect(page.getByRole('button', { name: '进入舞台' })).toHaveCount(0)
+  await page.getByRole('button', { name: '查看质量报告' }).click()
+  const report = page.getByRole('region', { name: '质量报告' })
+  await expect(report.getByText('规则检查')).toBeVisible()
+  await expect(report.getByText('MOCK 语义检查')).toBeVisible()
+  await report.getByRole('button', { name: '修正', exact: true }).click()
+  await expect(page.getByText('定向修正后仍未通过复检，作品未发布。')).toBeVisible()
+  await expect(page.getByText('质量：QUALITY_NOT_MET，未发布 · 修正 2/2')).toBeVisible()
+  await expect(report.getByRole('button', { name: '修正', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '进入舞台' })).toHaveCount(0)
 })
 
 test('published version history survives regeneration and complete deletion', async ({ page }) => {

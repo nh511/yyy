@@ -207,6 +207,68 @@ class GenerationLifecycleIT {
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
+    void directedCorrectionsPersistAndNeverBypassTheVersionBudget(boolean unresolved) throws Exception {
+        var mapper = new ObjectMapper();
+        var target = new java.util.concurrent.atomic.AtomicReference<String>();
+        var injected = new JdbcTemplate(ds) {
+            @Override public int update(String sql, Object... args) {
+                if (sql.startsWith("INSERT INTO generation_stage_results") && target.get().equals(args[0]) && "SCRIPT".equals(args[1])) {
+                    try {
+                        var envelope = mapper.readTree((String) args[2]);
+                        var draft = (com.fasterxml.jackson.databind.node.ObjectNode) envelope.path("data");
+                        draft.putNull("title");
+                        ((com.fasterxml.jackson.databind.node.ObjectNode) draft.at("/scenes/4")).putNull("event");
+                        if (unresolved) ((com.fasterxml.jackson.databind.node.ObjectNode) draft.at("/scenes/0/lines/1")).put("text", "已确认事实");
+                        args[2] = mapper.writeValueAsString(envelope);
+                    } catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw new AssertionError(e); }
+                }
+                return super.update(sql, args);
+            }
+        };
+        var service = service(injected);
+        String upload = upload(), id = submit(service, upload);
+        target.set(id);
+        service.start();
+        try {
+            await(service, id, "FAILED");
+            assertThat(service.find(owner, id).errorCode()).isEqualTo("QUALITY_NOT_MET");
+            var initial = service.quality(owner, id);
+            assertThat(initial.reports()).extracting(GenerationService.QualityReport::type).containsExactly("RULE_CHECK", "MOCK_SEMANTIC_CHECK");
+            String plan = result(id, "PLAN"), facts = result(id, "ANALYSIS");
+            var draft = mapper.readTree(result(id, "SCRIPT")).path("data").deepCopy();
+            assertThatThrownBy(() -> service.correct(owner, id, 2, List.of("SOURCE_MISMATCH"))).isInstanceOf(GenerationService.InvalidQualityCorrection.class);
+            assertThat(service.correct(owner, id, 2, List.of("MISSING_TITLE")).qualityCorrectionCount()).isOne();
+            assertThatThrownBy(() -> service.correct(owner, id, 2, List.of("MISSING_EVENT_BEAT"))).isInstanceOf(GenerationService.NotReady.class);
+            assertThatThrownBy(() -> service.story(owner, id)).isInstanceOf(GenerationService.NotReady.class);
+            var afterOne = service.quality(owner, id);
+            assertThat(afterOne.reports().get(2).beforeSummary().path("titlePresent").asBoolean()).isFalse();
+            assertThat(afterOne.reports().get(2).afterSummary().path("titlePresent").asBoolean()).isTrue();
+            assertThat(service.correct(owner, id, 5, List.of("MISSING_EVENT_BEAT")).qualityCorrectionCount()).isEqualTo(2);
+            assertThat(service.find(owner, id).attemptNumber()).isOne();
+            assertThat(result(id, "PLAN")).isEqualTo(plan);
+            assertThat(result(id, "ANALYSIS")).isEqualTo(facts);
+            ((com.fasterxml.jackson.databind.node.ObjectNode) draft).put("title", "灯下未完的故事");
+            ((com.fasterxml.jackson.databind.node.ObjectNode) draft.at("/scenes/4")).put("event", "starfire");
+            assertThat(mapper.readTree(result(id, "SCRIPT")).path("data")).isEqualTo(draft);
+            if (unresolved) {
+                assertThatThrownBy(() -> service.correct(owner, id, 8, List.of("MISSING_TITLE"))).isInstanceOf(GenerationService.QualityLimit.class);
+                assertThat(service.retry(owner, id, 1).attemptNumber()).isEqualTo(2);
+                await(service, id, "FAILED");
+                assertThat(service.quality(owner, id).correctionCount()).isEqualTo(2);
+                assertThat(service.find(owner, id).errorCode()).isEqualTo("QUALITY_NOT_MET");
+                assertThatThrownBy(() -> service.story(owner, id)).isInstanceOf(GenerationService.NotReady.class);
+                assertThat(db.queryForObject("SELECT COUNT(*) FROM generation_stories WHERE job_id=?", Integer.class, id)).isZero();
+            } else {
+                await(service, id, "SUCCEEDED");
+                assertThat(service.story(owner, id)).isEqualTo(GenerationService.buildStory());
+                assertThat(service.quality(owner, id).reports().getLast().passed()).isTrue();
+            }
+            assertThat(deletion.delete(owner, upload)).isTrue();
+            assertGone(upload, id);
+        } finally { service.stop(); }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
     void cleanupFailureIsDurableAndRestartCompensates(boolean databaseFailsAfterRemove) throws Exception {
         var service = service(db);
         String upload = upload(), id = submit(service, upload);
@@ -247,13 +309,16 @@ class GenerationLifecycleIT {
     private Timestamp stageTime(String id, String stage) {
         return db.queryForObject("SELECT completed_at FROM generation_stage_results WHERE job_id=? AND stage=?", Timestamp.class, id, stage);
     }
+    private String result(String id, String stage) {
+        return db.queryForObject("SELECT result_json FROM generation_stage_results WHERE job_id=? AND stage=?", String.class, id, stage);
+    }
     private void await(GenerationService service, String id, String status) throws InterruptedException {
         long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
         while (!status.equals(service.find(owner, id).status()) && System.nanoTime() < end) Thread.sleep(40);
         assertThat(service.find(owner, id).status()).isEqualTo(status);
     }
     private void assertGone(String upload, String id) throws Exception {
-        for (String table : List.of("generation_stage_results", "generation_stories"))
+        for (String table : List.of("generation_stage_results", "generation_stories", "generation_quality_reports"))
             assertThat(db.queryForObject("SELECT COUNT(*) FROM " + table + " WHERE job_id=?", Integer.class, id)).isZero();
         assertThat(db.queryForObject("SELECT COUNT(*) FROM generation_jobs WHERE upload_id=?", Integer.class, upload)).isZero();
         assertThat(db.queryForObject("SELECT COUNT(*) FROM uploads WHERE id=?", Integer.class, upload)).isZero();

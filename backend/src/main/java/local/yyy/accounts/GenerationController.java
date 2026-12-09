@@ -17,6 +17,7 @@ final class GenerationController {
     record Response(GenerationService.Job job) {}
     record Error(String code, String message) {}
     record Retry(int attemptNumber) {}
+    record Correction(int checkNumber, java.util.List<String> issueCodes) {}
 
     @PostMapping
     ResponseEntity<?> submit(@AuthenticationPrincipal AccountIdentity identity, @RequestBody Request request) {
@@ -52,6 +53,19 @@ final class GenerationController {
         return action(id, () -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new Response(generations.cancel(identity.id(), id))));
     }
 
+    @GetMapping("/{id}/quality")
+    ResponseEntity<?> quality(@AuthenticationPrincipal AccountIdentity identity, @PathVariable String id) {
+        if (!GenerationService.validId(id)) return ResponseEntity.notFound().build();
+        try { return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(generations.quality(identity.id(), id)); }
+        catch (GenerationService.NotFound e) { return ResponseEntity.notFound().build(); }
+        catch (DataAccessException e) { return unavailable(); }
+    }
+
+    @PostMapping("/{id}/quality-corrections")
+    ResponseEntity<?> correct(@AuthenticationPrincipal AccountIdentity identity, @PathVariable String id, @RequestBody Correction correction) {
+        return action(id, () -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new Response(generations.correct(identity.id(), id, correction.checkNumber(), correction.issueCodes()))));
+    }
+
     @GetMapping("/deletions")
     ResponseEntity<?> deletions(@AuthenticationPrincipal AccountIdentity identity) {
         try { return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(deletions.list(identity.id())); }
@@ -71,6 +85,8 @@ final class GenerationController {
         catch (GenerationService.NotFound e) { return ResponseEntity.notFound().build(); }
         catch (GenerationService.NotReady e) { return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(new Error("INVALID_STATE", "当前状态不允许此操作，请刷新后重试。")); }
         catch (GenerationService.InvalidGeneration e) { return ResponseEntity.badRequest().body(new Error("INVALID_GENERATION", "无效的生成操作。")); }
+        catch (GenerationService.InvalidQualityCorrection e) { return ResponseEntity.badRequest().body(new Error("INVALID_QUALITY_CORRECTION", "只能选择最近质量报告指出的可修正问题。")); }
+        catch (GenerationService.QualityLimit e) { return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(new Error("QUALITY_NOT_MET", "质量修正次数已达上限，作品不会发布。")); }
         catch (DataAccessException e) { return unavailable(); }
     }
 

@@ -4,7 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -12,6 +12,9 @@ import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import local.yyy.accounts.MockQuality.Evaluation;
+import local.yyy.accounts.MockQuality.Issue;
+import local.yyy.accounts.MockQuality.Plan;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.LoggerFactory;
@@ -26,6 +29,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 final class GenerationService {
     static final String MODE = "MOCK";
     static final String TEMPLATE = "lantern-v1";
+    private static final int MAX_CORRECTIONS = MockQuality.MAX_CORRECTIONS;
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(GenerationService.class);
     private static final List<String> STAGES = List.of("ANALYSIS", "FEATURE_CARD", "PLAN", "SCRIPT", "QUALITY", "VISUALS", "READY");
     private final JdbcTemplate db;
@@ -41,7 +45,7 @@ final class GenerationService {
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
-    record Job(String id, String uploadId, String mode, String status, String stage, int completedStages, String errorCode, int versionNumber, int attemptNumber) {}
+    record Job(String id, String uploadId, String mode, String status, String stage, int completedStages, String errorCode, int versionNumber, int attemptNumber, String qualityStatus, int qualityCorrectionCount) {}
     record Submission(Job job, boolean created) {}
     record Analysis(String format, int width, int height, boolean imageAnalyzed) {}
     record FeatureCard(Analysis observedMetadata, List<String> visualAnchors, Character fictionalCharacter) {}
@@ -49,6 +53,9 @@ final class GenerationService {
     record Character(String name, String role) {}
     record Scene(String id, String title, String background, String character, String event, List<Line> lines) {}
     record Line(String speaker, String text, String kind) {}
+    record QualityReport(String type, String source, boolean passed, List<Issue> issues, JsonNode beforeSummary,
+                         JsonNode afterSummary, int checkNumber, int correctionNumber, String ruleVersion, String sceneVersion, String promptVersion) {}
+    record QualityView(String status, int correctionCount, int maxCorrections, List<QualityReport> reports) {}
 
     @PostConstruct void start() { worker.scheduleWithFixedDelay(this::workOnce, 0, 120, TimeUnit.MILLISECONDS); }
     @PreDestroy void stop() { worker.shutdownNow(); }
@@ -99,9 +106,80 @@ final class GenerationService {
             if (attempt < job.attemptNumber()) return job;
             if (attempt != job.attemptNumber() || !List.of("FAILED", "CANCELLED").contains(job.status())) throw new NotReady();
             int start = resumeIndex(id, job.stage());
-            db.update("UPDATE generation_jobs SET status='QUEUED',current_stage=?,error_code=NULL,attempt_number=attempt_number+1 WHERE id=?", STAGES.get(start), id);
+            db.update("UPDATE generation_jobs SET status='QUEUED',current_stage=?,error_code=NULL,attempt_number=attempt_number+1,quality_status=CASE WHEN ? THEN 'PENDING' ELSE quality_status END WHERE id=?", STAGES.get(start), start <= STAGES.indexOf("QUALITY"), id);
             return requireJob(owner, id);
         });
+    }
+
+    QualityView quality(long owner, String id) {
+        return transaction.execute(ignored -> {
+            lockJob(owner, id);
+            Job job = requireJob(owner, id);
+            return new QualityView(job.qualityStatus(), job.qualityCorrectionCount(), MAX_CORRECTIONS, reports(id));
+        });
+    }
+
+    private void lockJob(long owner, String id) {
+        if (db.queryForList("SELECT id FROM generation_jobs WHERE id=? AND owner_user_id=? FOR UPDATE", String.class, id, owner).isEmpty()) throw new NotFound();
+    }
+
+    Job correct(long owner, String id, int checkNumber, List<String> requestedCodes) {
+        return transaction.execute(ignored -> {
+            lockJob(owner, id);
+            Job job = requireJob(owner, id);
+            if (!"FAILED".equals(job.status()) || !"QUALITY_NOT_MET".equals(job.qualityStatus())) throw new NotReady();
+            if (job.qualityCorrectionCount() >= MAX_CORRECTIONS) throw new QualityLimit();
+            if (requestedCodes == null || requestedCodes.isEmpty() || checkNumber < 1) throw new InvalidQualityCorrection();
+            int next = nextReportNumber(id);
+            if (checkNumber != next - 1) throw new NotReady();
+            try {
+                var original = readStage(id, "SCRIPT", Story.class);
+                var plan = readStage(id, "PLAN", Plan.class);
+                var facts = readStage(id, "ANALYSIS", Analysis.class);
+                var selected = new LinkedHashSet<>(requestedCodes);
+                var allowed = reports(id).stream().filter(r -> r.checkNumber() == checkNumber || r.checkNumber() == checkNumber - 1)
+                    .flatMap(r -> r.issues().stream()).filter(Issue::correctable).toList();
+                var targets = MockQuality.check(facts, plan, original).issues().stream()
+                    .filter(i -> i.correctable() && selected.contains(i.code()) && allowed.contains(i)).toList();
+                if (!targets.stream().map(Issue::code).collect(java.util.stream.Collectors.toSet()).equals(selected)) throw new InvalidQualityCorrection();
+                var corrected = MockQuality.correct(original, targets);
+                var evaluation = MockQuality.check(facts, plan, corrected);
+                int count = job.qualityCorrectionCount() + 1;
+                insertReport(id, next, "CORRECTION", evaluation.passed(), targets, summary(original), summary(corrected), count);
+                insertQualityReports(id, next + 1, evaluation, corrected, count);
+                requireChanged(db.update("UPDATE generation_stage_results SET result_json=? WHERE job_id=? AND stage='SCRIPT'", envelope(corrected), id));
+                requireChanged(db.update("UPDATE generation_stage_results SET result_json=? WHERE job_id=? AND stage='QUALITY'", envelope(qualityMarker(evaluation)), id));
+                requireChanged(db.update("UPDATE generation_jobs SET status=?,current_stage=?,error_code=?,quality_status=?,quality_correction_count=? WHERE id=? AND status='FAILED'",
+                    evaluation.passed() ? "QUEUED" : "FAILED", evaluation.passed() ? "VISUALS" : "QUALITY", evaluation.passed() ? null : "QUALITY_NOT_MET",
+                    evaluation.passed() ? "PASSED" : "QUALITY_NOT_MET", count, id));
+                return requireJob(owner, id);
+            } catch (JsonProcessingException e) { throw new DataAccessException("Invalid quality correction input", e) {}; }
+        });
+    }
+
+    private List<QualityReport> reports(String id) {
+        return db.query("SELECT report_type,source,passed,issues_json,before_summary,after_summary,check_number,correction_number,rule_version,scene_version,prompt_version FROM generation_quality_reports WHERE job_id=? ORDER BY check_number",
+            (rs, n) -> {
+                try {
+                    return new QualityReport(rs.getString(1), rs.getString(2), rs.getBoolean(3),
+                        json.readValue(rs.getString(4), json.getTypeFactory().constructCollectionType(List.class, Issue.class)),
+                        rs.getString(5) == null ? null : json.readTree(rs.getString(5)),
+                        rs.getString(6) == null ? null : json.readTree(rs.getString(6)), rs.getInt(7), rs.getInt(8), rs.getString(9), rs.getString(10), rs.getString(11));
+                } catch (JsonProcessingException e) { throw new DataAccessException("Invalid quality report", e) {}; }
+            }, id);
+    }
+
+    private int nextReportNumber(String id) {
+        return db.queryForObject("SELECT COALESCE(MAX(check_number),0)+1 FROM generation_quality_reports WHERE job_id=?", Integer.class, id);
+    }
+
+    private void insertReport(String id, int number, String type, boolean passed, List<Issue> issues,
+                              JsonNode before, JsonNode after, int correction) {
+        try {
+            db.update("INSERT INTO generation_quality_reports (job_id,check_number,report_type,source,passed,issues_json,before_summary,after_summary,rule_version,scene_version,prompt_version,correction_number) VALUES (?,?,?,'MOCK',?,?,?,?,?,?,?,?)",
+                id, number, type, passed, json.writeValueAsString(issues), before == null ? null : json.writeValueAsString(before),
+                after == null ? null : json.writeValueAsString(after), MockQuality.RULE_VERSION, MockQuality.SCENE_VERSION, MockQuality.PROMPT_VERSION, correction);
+        } catch (JsonProcessingException e) { throw new DataAccessException("Cannot write quality report", e) {}; }
     }
 
     Job cancel(long owner, String id) {
@@ -121,9 +199,9 @@ final class GenerationService {
     Job find(long ownerId, String id) {
         return db.query(JOB_SELECT + " WHERE g.id=? AND g.owner_user_id=?", GenerationService::mapJob, id, ownerId).stream().findFirst().orElse(null);
     }
-    private static final String JOB_SELECT = "SELECT id,upload_id,mode,status,current_stage,error_code,(SELECT COUNT(*) FROM generation_stage_results r WHERE r.job_id=g.id),version_number,attempt_number FROM generation_jobs g";
+    private static final String JOB_SELECT = "SELECT id,upload_id,mode,status,current_stage,error_code,(SELECT COUNT(*) FROM generation_stage_results r WHERE r.job_id=g.id),version_number,attempt_number,quality_status,quality_correction_count FROM generation_jobs g";
     private static Job mapJob(java.sql.ResultSet rs, int n) throws java.sql.SQLException {
-        return new Job(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5), rs.getInt(7), rs.getString(6), rs.getInt(8), rs.getInt(9));
+        return new Job(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5), rs.getInt(7), rs.getString(6), rs.getInt(8), rs.getInt(9), rs.getString(10), rs.getInt(11));
     }
     Story story(long ownerId, String id) {
         return db.query("""
@@ -184,9 +262,9 @@ final class GenerationService {
                 && switch (stage) {
                     case "ANALYSIS" -> data.path("width").asInt() > 0 && data.path("height").asInt() > 0 && data.path("imageAnalyzed").isBoolean() && !data.path("imageAnalyzed").asBoolean();
                     case "FEATURE_CARD" -> data.path("visualAnchors").isArray() && data.path("fictionalCharacter").isObject();
-                    case "PLAN" -> data.isArray() && data.size() == 6;
-                    case "SCRIPT" -> validStory(json.treeToValue(data, Story.class));
-                    case "QUALITY" -> data.path("passed").asBoolean(false);
+                    case "PLAN" -> data.isObject() && json.treeToValue(data, Plan.class) != null;
+                    case "SCRIPT" -> data.isObject() && json.treeToValue(data, Story.class) != null;
+                    case "QUALITY" -> data.path("passed").asBoolean(false) && MockQuality.RULE_VERSION.equals(data.path("ruleVersion").asText());
                     case "VISUALS" -> data.path("backgrounds").isArray() && data.path("characters").isArray() && data.path("events").isArray();
                     default -> false;
                 };
@@ -195,6 +273,15 @@ final class GenerationService {
 
     private JsonNode stageData(String id, String stage) throws JsonProcessingException {
         return json.readTree(db.queryForObject("SELECT result_json FROM generation_stage_results WHERE job_id=? AND stage=?", String.class, id, stage)).path("data");
+    }
+    private <T> T readStage(String id, String stage, Class<T> type) throws JsonProcessingException {
+        return json.treeToValue(stageData(id, stage), type);
+    }
+    private String envelope(Object data) throws JsonProcessingException {
+        return json.writeValueAsString(Map.of("source", MODE, "template", TEMPLATE, "data", data));
+    }
+    private static Map<String, Object> qualityMarker(Evaluation evaluation) {
+        return Map.of("passed", evaluation.passed(), "ruleVersion", MockQuality.RULE_VERSION);
     }
     private void workOnce() {
         try {
@@ -221,7 +308,9 @@ final class GenerationService {
                     case "QUALITY", "READY" -> json.treeToValue(stageData(id, "SCRIPT"), Story.class);
                     default -> null;
                 };
-                boolean failed = "QUALITY".equals(stage) && !validStory(script);
+                Evaluation evaluation = "QUALITY".equals(stage)
+                    ? MockQuality.check(readStage(id, "ANALYSIS", Analysis.class), readStage(id, "PLAN", Plan.class), script) : null;
+                boolean failed = evaluation != null && !evaluation.passed();
                 Object data = switch (stage) {
                     case "ANALYSIS" -> db.queryForObject("""
                         SELECT u.detected_format,u.width,u.height FROM generation_jobs g JOIN uploads u
@@ -229,14 +318,14 @@ final class GenerationService {
                         WHERE g.id=? AND u.storage_state='READY'
                         """, (rs, n) -> new Analysis(rs.getString(1), rs.getInt(2), rs.getInt(3), false), id);
                     case "FEATURE_CARD" -> new FeatureCard(json.treeToValue(stageData(id, "ANALYSIS"), Analysis.class), List.of("示例红灯外壳", "金色提环"), new Character("灯灵", "引路者"));
-                    case "PLAN" -> buildStory().scenes().stream().map(s -> Map.of("id", s.id(), "title", s.title())).toList();
+                    case "PLAN" -> MockQuality.plan(readStage(id, "ANALYSIS", Analysis.class));
                     case "SCRIPT" -> buildStory();
-                    case "QUALITY" -> Map.of("passed", !failed, "check", "MOCK_STRUCTURE");
+                    case "QUALITY" -> qualityMarker(evaluation);
                     case "VISUALS" -> Map.of("backgrounds", List.of("forest", "moon"), "characters", List.of("lantern"), "events", List.of("starfire"));
                     case "READY" -> Map.of("sceneCount", script.scenes().size());
                     default -> throw new IllegalStateException("Unknown mock stage");
                 };
-                String result = json.writeValueAsString(Map.of("source", MODE, "template", TEMPLATE, "data", data));
+                String result = envelope(data);
                 String publication = "READY".equals(stage) ? json.writeValueAsString(script) : null;
                 boolean committed = Boolean.TRUE.equals(transaction.execute(ignored -> {
                     // Lock and fence the attempt before any insert. A deleted, cancelled or superseded task cannot publish.
@@ -246,11 +335,19 @@ final class GenerationService {
                     }
                     db.update("INSERT INTO generation_stage_results (job_id,stage,result_json) VALUES (?,?,?)", id, stage, result);
                     if (publication != null) {
+                        if (!Boolean.TRUE.equals(db.queryForObject("SELECT quality_status='PASSED' FROM generation_jobs WHERE id=?", Boolean.class, id)))
+                            throw new IllegalStateException("Publication requires a passed quality check");
                         db.update("INSERT INTO generation_stories (job_id,story_json) VALUES (?,?)", id, publication);
                         requireChanged(finish(claim, "SUCCEEDED", null, "RUNNING"));
                     } else if (failed) {
-                        requireChanged(finish(claim, "FAILED", "MOCK_CONTRACT_FAILED", "RUNNING"));
+                        insertQualityReports(id, nextReportNumber(id), evaluation, script, currentCorrections(id));
+                        db.update("UPDATE generation_jobs SET quality_status='QUALITY_NOT_MET' WHERE id=?", id);
+                        requireChanged(finish(claim, "FAILED", "QUALITY_NOT_MET", "RUNNING"));
                     } else {
+                        if (evaluation != null) {
+                            insertQualityReports(id, nextReportNumber(id), evaluation, script, currentCorrections(id));
+                            db.update("UPDATE generation_jobs SET quality_status='PASSED' WHERE id=?", id);
+                        }
                         requireChanged(db.update("UPDATE generation_jobs SET current_stage=? WHERE id=? AND execution_token=? AND status='RUNNING'", next, id, claim.token()));
                     }
                     return true;
@@ -270,18 +367,23 @@ final class GenerationService {
     }
     private static void requireChanged(int rows) { if (rows != 1) throw new IllegalStateException("Mock job lost its running state"); }
 
-    static boolean validStory(Story story) {
-        if (!MODE.equals(story.mode()) || !TEMPLATE.equals(story.version()) || story.title().isBlank()
-                || story.scenes().size() < 6 || story.scenes().size() > 8) return false;
-        var ids = new HashSet<String>();
-        return story.scenes().stream().allMatch(s -> !s.id().isBlank() && ids.add(s.id()) && !s.title().isBlank()
-            && List.of("forest", "moon").contains(s.background()) && "lantern".equals(s.character())
-            && (s.event() == null || "starfire".equals(s.event())) && s.lines().size() >= 2
-            && s.lines().stream().allMatch(line -> !line.text().isBlank() && switch (line.kind()) {
-                case "narration" -> "旁白".equals(line.speaker());
-                case "dialogue" -> List.of("你", story.character().name()).contains(line.speaker());
-                default -> false;
-            }));
+    private void insertQualityReports(String id, int number, Evaluation evaluation, Story story, int count) {
+        var summary = summary(story);
+        insertReport(id, number, evaluation.rules().type(), evaluation.rules().passed(), evaluation.rules().issues(), summary, null, count);
+        insertReport(id, number + 1, evaluation.semantic().type(), evaluation.semantic().passed(), evaluation.semantic().issues(), summary, null, count);
+    }
+
+    private int currentCorrections(String id) { return db.queryForObject("SELECT quality_correction_count FROM generation_jobs WHERE id=?", Integer.class, id); }
+    private JsonNode summary(Story story) {
+        if (story == null) return null;
+        List<Scene> scenes = story.scenes() == null ? List.of() : story.scenes();
+        var value = json.createObjectNode().put("titlePresent", story.title() != null && !story.title().isBlank()).put("sceneCount", scenes.size());
+        var summary = value.putArray("scenes");
+        for (Scene scene : scenes) {
+            if (scene == null) summary.addNull();
+            else summary.addObject().put("titlePresent", scene.title() != null && !scene.title().isBlank()).put("hasEvent", scene.event() != null);
+        }
+        return value;
     }
 
     static Story buildStory() {
@@ -299,6 +401,8 @@ final class GenerationService {
     }
     private Story parseStory(String value) { try { return json.readValue(value, Story.class); } catch (JsonProcessingException e) { throw new DataAccessException("Invalid story", e) {}; } }
     static final class InvalidGeneration extends RuntimeException {}
+    static final class InvalidQualityCorrection extends RuntimeException {}
+    static final class QualityLimit extends RuntimeException {}
     static final class NotFound extends RuntimeException {}
     static final class NotReady extends RuntimeException {}
 }

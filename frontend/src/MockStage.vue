@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ArrowLeft, ChevronRight, Play, RefreshCw, RotateCcw, Trash2, X } from 'lucide-vue-next'
+import { ArrowLeft, ChevronRight, Eye, Play, RefreshCw, RotateCcw, Trash2, X } from 'lucide-vue-next'
 
 const props = defineProps({ uploads: { type: Array, required: true }, call: { type: Function, required: true }, reloadUploads: { type: Function, required: true } })
 const emit = defineEmits(['session-expired'])
@@ -14,7 +14,7 @@ const readingId = ref('')
 const sceneIndex = ref(0)
 const lineIndex = ref(0)
 const missing = ref({})
-const stageNames = { ANALYSIS: '图片元数据', FEATURE_CARD: '示例特征卡', PLAN: '剧情规划', SCRIPT: '场景剧本', QUALITY: '结构检查', VISUALS: '示例图', READY: '阅读准备' }
+const stageNames = { ANALYSIS: '图片元数据', FEATURE_CARD: '示例特征卡', PLAN: '剧情规划', SCRIPT: '场景剧本', QUALITY: '质量检查', VISUALS: '示例图', READY: '阅读准备' }
 const statusNames = { QUEUED: '排队中', RUNNING: '生成中', FAILED: '生成失败', SUCCEEDED: '已完成', CANCEL_REQUESTED: '取消中', CANCELLED: '已取消' }
 const choices = computed(() => props.uploads.filter(upload => !jobs.value.some(job => job.uploadId === upload.id)))
 const selected = computed(() => choices.value.find(item => item.id === uploadId.value)?.id ?? choices.value[0]?.id ?? '')
@@ -23,6 +23,16 @@ const line = computed(() => scene.value?.lines[lineIndex.value])
 const ended = computed(() => scene.value && sceneIndex.value === story.value.scenes.length - 1 && lineIndex.value === scene.value.lines.length - 1)
 let timer, disposed = false, loading
 const deletion = ref([])
+const quality = ref(null)
+const qualityJobId = ref('')
+const qualityBusy = ref(false)
+const latestCheck = computed(() => quality.value?.reports.at(-1)?.checkNumber ?? 0)
+
+function qualityLabel(job) {
+  if (job.qualityStatus === 'LEGACY') return '旧版，无 T005 报告'
+  if (job.qualityStatus === 'PASSED') return 'MOCK 检查已通过'
+  return 'QUALITY_NOT_MET，未发布'
+}
 
 function showError(e) {
   if (e.status === 401) emit('session-expired')
@@ -45,6 +55,10 @@ async function loadHistory() {
     if (disposed) return
     jobs.value = items
     deletion.value = pending
+    if (qualityJobId.value && !items.some(item => item.id === qualityJobId.value)) {
+      quality.value = null
+      qualityJobId.value = ''
+    }
     if (items.some(item => ['QUEUED', 'RUNNING', 'CANCEL_REQUESTED'].includes(item.status))) timer = setTimeout(refresh, 400)
   } catch (e) { if (!disposed) showError(e) }
 }
@@ -61,6 +75,27 @@ async function action(path, body, message) {
 function retry(job) { return action(`/generation/${job.id}/retry`, { attemptNumber: job.attemptNumber }, '已重新排队，将复用有效阶段。') }
 function cancel(job) { return action(`/generation/${job.id}/cancel`, null, '已提交取消请求。') }
 function regenerate(job) { return action(`/generation/${job.id}/regenerate`, null, '已创建新版本，旧版本仍保留。') }
+async function showQuality(job) {
+  if (qualityBusy.value) return
+  error.value = ''
+  qualityBusy.value = true
+  try { quality.value = await props.call(`/generation/${job.id}/quality`); qualityJobId.value = job.id }
+  catch (e) { if (!disposed) showError(e) }
+  finally { qualityBusy.value = false }
+}
+async function correctQuality(job, codes) {
+  if (qualityBusy.value) return
+  notice.value = error.value = ''
+  qualityBusy.value = true
+  try {
+    const { job: result } = await props.call(`/generation/${job.id}/quality-corrections`, { checkNumber: latestCheck.value, issueCodes: codes }, 'POST')
+    notice.value = result.qualityStatus === 'PASSED' ? '定向修正后复检通过。' : '定向修正后仍未通过复检，作品未发布。'
+    quality.value = await props.call(`/generation/${job.id}/quality`)
+    await refresh()
+  }
+  catch (e) { if (!disposed) showError(e) }
+  finally { qualityBusy.value = false }
+}
 async function removeWork(uploadId, retrying = false) {
   if (busy.value || (!retrying && !window.confirm('将删除原图及其全部故事版本，且无法恢复。继续吗？'))) return
   busy.value = true
@@ -137,12 +172,22 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <strong>{{ uploads.find(item => item.id === job.uploadId)?.filename ?? '模拟故事' }} · 第 {{ job.versionNumber }} 版 · 第 {{ job.attemptNumber }} 次</strong>
         <p>{{ statusNames[job.status] }} · {{ stageNames[job.stage] }} · {{ job.completedStages }}/7</p>
         <progress :value="job.completedStages" max="7" aria-label="模拟生成阶段"></progress>
-        <p v-if="job.errorCode" class="error">{{ job.errorCode === 'MOCK_CONTRACT_FAILED' ? '示例内容未通过结构检查，未发布作品。' : '模拟生成未完成，未发布作品。' }}</p>
+        <p v-if="job.errorCode && job.errorCode !== 'QUALITY_NOT_MET'" class="error">模拟生成未完成，未发布作品。</p>
+        <p v-if="job.qualityStatus && job.qualityStatus !== 'PENDING'" :class="job.qualityStatus === 'PASSED' ? 'quality-pass' : job.qualityStatus === 'LEGACY' ? 'hint' : 'error'">质量：{{ qualityLabel(job) }}<template v-if="job.qualityStatus !== 'LEGACY'"> · 修正 {{ job.qualityCorrectionCount }}/2</template></p>
         <button v-if="job.status === 'SUCCEEDED'" class="secondary" :disabled="busy" @click="open(job)"><Play :size="17" aria-hidden="true" />进入舞台</button>
         <button v-if="job.status === 'SUCCEEDED'" class="secondary" :disabled="busy" @click="regenerate(job)"><RotateCcw :size="17" aria-hidden="true" />重生成</button>
         <button v-if="['QUEUED','RUNNING'].includes(job.status)" class="secondary" :disabled="busy" @click="cancel(job)"><X :size="17" aria-hidden="true" />取消</button>
         <button v-if="['FAILED','CANCELLED'].includes(job.status)" class="secondary" :disabled="busy" @click="retry(job)"><RefreshCw :size="17" aria-hidden="true" />重试</button>
+        <button v-if="['PASSED','QUALITY_NOT_MET'].includes(job.qualityStatus)" class="secondary" :disabled="busy || qualityBusy" @click="showQuality(job)"><Eye :size="17" aria-hidden="true" />查看质量报告</button>
         <button class="danger" :disabled="busy" @click="removeWork(job.uploadId)"><Trash2 :size="17" aria-hidden="true" />删除作品</button>
+        <section v-if="qualityJobId === job.id && quality" class="quality-report" aria-label="质量报告">
+          <strong>质量报告 · {{ quality.correctionCount }}/{{ quality.maxCorrections }} 次修正</strong>
+          <button class="secondary" aria-label="关闭质量报告" @click="qualityJobId = ''; quality = null"><X :size="17" aria-hidden="true" /></button>
+          <template v-for="report in quality.reports" :key="`${report.checkNumber}-${report.type}`">
+            <p><b>{{ report.type === 'RULE_CHECK' ? '规则检查' : report.type === 'MOCK_SEMANTIC_CHECK' ? 'MOCK 语义检查' : '修正记录' }}</b> · {{ report.passed ? '通过' : '未通过' }} · {{ report.source }}</p>
+            <ul v-if="report.issues.length"><li v-for="issue in report.issues" :key="`${issue.code}-${issue.path}`">{{ issue.message }} <code>{{ issue.path }}</code><button v-if="report.type !== 'CORRECTION' && report.checkNumber >= latestCheck - 1 && job.qualityStatus === 'QUALITY_NOT_MET' && issue.correctable && quality.correctionCount < quality.maxCorrections" class="link-button" :disabled="busy || qualityBusy" @click="correctQuality(job, [issue.code])"><RefreshCw :size="14" aria-hidden="true" />修正</button></li></ul>
+          </template>
+        </section>
       </article>
       <article v-for="item in deletion" :key="item.uploadId" class="mock-job deletion-item">
         <strong>删除清理待完成</strong><p>{{ item.errorCode ? '原图清理失败' : '原图尚待清理' }} · 已尝试 {{ item.attempts }} 次</p>
@@ -188,6 +233,12 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
 .mock-job p { margin: 6px 0; }
 .mock-job progress { display: block; max-width: 100%; margin-bottom: 10px; accent-color: #24665b; }
 .mock-job button { margin: 4px 6px 0 0; }
+.quality-pass { color: #215f54; font-weight: 700; }
+.quality-report { margin-top: 10px; padding: 12px; border-left: 3px solid #842f2a; background: #fff8f5; }
+.quality-report p { margin: 6px 0; }
+.quality-report ul { margin: 6px 0 0; padding-left: 20px; }
+.quality-report li { margin: 5px 0; }
+.link-button { min-height: 32px; margin-left: 8px; padding: 4px 8px; border: 1px solid #842f2a; color: #842f2a; background: transparent; }
 .danger { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 16px; border: 1px solid #842f2a; color: #842f2a; background: transparent; }
 .danger:hover { background: #faeae7; }
 .mock-stage { border: 1px solid #243d42; background: #172a32; color: #fff; }

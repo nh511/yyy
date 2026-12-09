@@ -10,6 +10,7 @@
 | [T002-upload-storage.md](T002-upload-storage.md) | Q05 已确认；T002/G1 已通过 | T002、T003、T008 |
 | [T003-mock-stage.md](T003-mock-stage.md) | T003 首版模拟生成基线 | T003、T004 |
 | [T004-lifecycle.md](T004-lifecycle.md) | Q07 已确认；T004 本机验收通过 | T004、T010、T012 |
+| [T005-quality.md](T005-quality.md) | **CONFIRMED**；Q09 已确认 | T005、T007、T010 |
 
 后续按任务新增最小必要的认证 API/数据表、上传存储、剧本状态、任务幂等/删除、模型适配与实验协议，不在 bootstrap 虚构路由或表结构。
 

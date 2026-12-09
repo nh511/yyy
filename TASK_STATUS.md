@@ -8,7 +8,7 @@
 | T002 | 授权图片上传与持久预览 | DONE | T001、Q05 | [计划](DEVELOPMENT_PLAN.md#t002) | [本地证据](docs/evidence/T002-2026-12-09.md) | 本地 T002 与 G1 验收通过；已建立独立提交并推送 `master`，不启动 T003 |
 | T003 | 显式模拟生成到舞台阅读 | DONE | T002、Q06 已确认 | [契约](docs/contracts/T003-mock-stage.md) | [本地证据](docs/evidence/T003-2026-12-09.md) | 本地验收通过；实现提交已同步 GitHub `master`，停在 T003 |
 | T004 | 恢复、重生成、历史与完整删除 | DONE | T003、Q06/Q07 已确认 | [契约](docs/contracts/T004-lifecycle.md) | [本机验收](docs/evidence/T004-2026-12-09.md) | 任务验收无缺项；发布核对见 [检查点](docs/sessions/2026-12-09-T004.md)；不启动 T005 |
-| T005 | 结构化规划、检查与局部修正 | TODO | T003、Q09 | [计划](DEVELOPMENT_PLAN.md#t005) | 无，未执行 | 状态与修正验证 |
+| T005 | 结构化规划、检查与局部修正 | DONE | T003/T004、Q09 已确认 | [计划](DEVELOPMENT_PLAN.md#t005) | [本地验收与 G2 证据](docs/evidence/T005-2026-12-09.md) | 本地验收无缺项；真实模型不在范围 |
 | T006 | 模型服务与视觉能力调查 | TODO | 基线；建议 T002 后尽早 | [计划](DEVELOPMENT_PLAN.md#t006) | 无，未执行 | 候选/政策/成本/能力证据 |
 | T007 | DeepSeek 真实文本与检查 | TODO | T005/T006、Q08/Q09、凭据预算 | [计划](DEVELOPMENT_PLAN.md#t007) | 无，未执行 | 无 Key，不真实调用 |
 | T008 | 真实图片理解与特征卡 | TODO | T002/T006、Q08、凭据预算 | [计划](DEVELOPMENT_PLAN.md#t008) | 无，未执行 | 服务未选定 |
