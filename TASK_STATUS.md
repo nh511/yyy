@@ -6,7 +6,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | T001 | 注册、登录和受保护页面 | DONE | Q01—Q04 已确认；真实 MySQL 8.4.9 | [契约](docs/contracts/T001-account-slice.md) | [A1—A8 本地证据](docs/evidence/T001-2026-12-07.md) | 本地验收无缺项；已只读确认 GitHub `master` 包含 `4be08c1` |
 | T002 | 授权图片上传与持久预览 | DONE | T001、Q05 | [计划](DEVELOPMENT_PLAN.md#t002) | [本地证据](docs/evidence/T002-2026-12-09.md) | 本地 T002 与 G1 验收通过；已建立独立提交并推送 `master`，不启动 T003 |
-| T003 | 显式模拟生成到舞台阅读 | DONE | T002、Q06 已确认 | [契约](docs/contracts/T003-mock-stage.md) | [本地证据](docs/evidence/T003-2026-12-09.md) | 本地验收通过；完成提交/普通推送后停在 T003 |
+| T003 | 显式模拟生成到舞台阅读 | DONE | T002、Q06 已确认 | [契约](docs/contracts/T003-mock-stage.md) | [本地证据](docs/evidence/T003-2026-12-09.md) | 本地验收通过；实现提交已同步 GitHub `master`，停在 T003 |
 | T004 | 恢复、重生成、历史与完整删除 | TODO | T003、Q06/Q07 | [计划](DEVELOPMENT_PLAN.md#t004) | 无，未执行 | 重启/删除竞态/清理 |
 | T005 | 结构化规划、检查与局部修正 | TODO | T003、Q09 | [计划](DEVELOPMENT_PLAN.md#t005) | 无，未执行 | 状态与修正验证 |
 | T006 | 模型服务与视觉能力调查 | TODO | 基线；建议 T002 后尽早 | [计划](DEVELOPMENT_PLAN.md#t006) | 无，未执行 | 候选/政策/成本/能力证据 |

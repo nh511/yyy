@@ -8,7 +8,7 @@
 - 范围：[PROJECT_BRIEF.md](PROJECT_BRIEF.md)；任务权威表：[TASK_STATUS.md](TASK_STATUS.md)；门禁：[DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md)。
 - 首切片：[T001 契约](docs/contracts/T001-account-slice.md)。
 - 本机入口：`http://127.0.0.1:5173/login`。运行中的进程和端口须复核。
-- 下一动作：记录 T003 提交/推送结果后停下，不启动 T004。
-- Git：T003 验收前本地和实时远端 `master` 均为 T002 `18399071d200dc831973739e770b9d489725040e`；最终 T003 SHA 以提交和推送后实时核对为准。
+- 下一动作：停在 T003 边界；等待用户单独授权 T004。
+- Git：T003 实现提交 `7098f0af795babf7c7b15f6b9318ce332909f07c` 已普通推送至 GitHub `master`，并经 `ls-remote` 核对。同步详情见活动检查点。
 - 证据：[T001 本地验证](docs/evidence/T001-2026-12-07.md)；[启动与复现](ENVIRONMENT_HANDOFF.md#t001-本地运行与验证)。
 - MinIO 已安装并实测；开发服务已恢复回环监听。T002 见 [T002 证据](docs/evidence/T002-2026-12-09.md)，T003 见 [T003 证据](docs/evidence/T003-2026-12-09.md)。真实模型、实验和产品发布均未开始。
