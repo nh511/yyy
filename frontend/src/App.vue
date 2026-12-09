@@ -30,7 +30,7 @@ function move(path, replace = false) {
 
 async function call(path, body, method = 'GET') {
   let settings = { method, cache: 'no-store', credentials: 'same-origin' }
-  if (method === 'POST') {
+  if (method !== 'GET') {
     const csrf = await fetch('/api/auth/csrf', settingsForGet())
     if (!csrf.ok) throw new Error('无法连接认证服务，请稍后重试。')
     const cookie = document.cookie.split('; ').find(item => item.startsWith('XSRF-TOKEN='))
@@ -187,7 +187,7 @@ onUnmounted(() => window.removeEventListener('popstate', onBack))
           </div>
           <p v-else class="hint">还没有保存的图片。</p>
         </section>
-        <MockStage :uploads="uploads" :call="call" @session-expired="checkRoute" />
+        <MockStage :uploads="uploads" :call="call" :reload-uploads="loadUploads" @session-expired="checkRoute" />
         <button class="secondary" :disabled="busy || uploadBusy" @click="logout"><LogOut :size="17" aria-hidden="true" />退出登录</button>
       </template>
       <template v-else><h1>登录状态</h1><button class="secondary" @click="checkRoute">重试</button></template>

@@ -11,10 +11,12 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/generation")
 final class GenerationController {
     private final GenerationService generations;
-    GenerationController(GenerationService generations) { this.generations = generations; }
+    private final GenerationDeletion deletions;
+    GenerationController(GenerationService generations, GenerationDeletion deletions) { this.generations = generations; this.deletions = deletions; }
     record Request(String uploadId, String mode) {}
     record Response(GenerationService.Job job) {}
     record Error(String code, String message) {}
+    record Retry(int attemptNumber) {}
 
     @PostMapping
     ResponseEntity<?> submit(@AuthenticationPrincipal AccountIdentity identity, @RequestBody Request request) {
@@ -29,6 +31,46 @@ final class GenerationController {
     @GetMapping
     ResponseEntity<?> list(@AuthenticationPrincipal AccountIdentity identity) {
         try { return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(generations.list(identity.id())); }
+        catch (DataAccessException e) { return unavailable(); }
+    }
+
+    @PostMapping("/{id}/regenerate")
+    ResponseEntity<?> regenerate(@AuthenticationPrincipal AccountIdentity identity, @PathVariable String id) {
+        return action(id, () -> {
+            var result = generations.regenerate(identity.id(), id);
+            return ResponseEntity.status(result.created() ? 202 : 200).cacheControl(CacheControl.noStore()).body(new Response(result.job()));
+        });
+    }
+
+    @PostMapping("/{id}/retry")
+    ResponseEntity<?> retry(@AuthenticationPrincipal AccountIdentity identity, @PathVariable String id, @RequestBody Retry retry) {
+        return action(id, () -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new Response(generations.retry(identity.id(), id, retry.attemptNumber()))));
+    }
+
+    @PostMapping("/{id}/cancel")
+    ResponseEntity<?> cancel(@AuthenticationPrincipal AccountIdentity identity, @PathVariable String id) {
+        return action(id, () -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new Response(generations.cancel(identity.id(), id))));
+    }
+
+    @GetMapping("/deletions")
+    ResponseEntity<?> deletions(@AuthenticationPrincipal AccountIdentity identity) {
+        try { return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(deletions.list(identity.id())); }
+        catch (DataAccessException e) { return unavailable(); }
+    }
+
+    @DeleteMapping("/works/{uploadId}")
+    ResponseEntity<?> delete(@AuthenticationPrincipal AccountIdentity identity, @PathVariable String uploadId) {
+        return action(uploadId, () -> deletions.delete(identity.id(), uploadId)
+            ? ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build()
+            : ResponseEntity.status(503).cacheControl(CacheControl.noStore()).body(new Error("CLEANUP_REQUIRED", "作品已不可访问，但原图清理尚未完成。请重试清理。")));
+    }
+
+    private ResponseEntity<?> action(String id, java.util.function.Supplier<ResponseEntity<?>> work) {
+        if (!GenerationService.validId(id)) return ResponseEntity.notFound().build();
+        try { return work.get(); }
+        catch (GenerationService.NotFound e) { return ResponseEntity.notFound().build(); }
+        catch (GenerationService.NotReady e) { return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(new Error("INVALID_STATE", "当前状态不允许此操作，请刷新后重试。")); }
+        catch (GenerationService.InvalidGeneration e) { return ResponseEntity.badRequest().body(new Error("INVALID_GENERATION", "无效的生成操作。")); }
         catch (DataAccessException e) { return unavailable(); }
     }
 

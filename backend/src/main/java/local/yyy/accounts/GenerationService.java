@@ -1,6 +1,7 @@
 package local.yyy.accounts;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.util.HashSet;
@@ -38,8 +39,9 @@ final class GenerationService {
         this.db = db;
         this.json = json;
         this.transaction = new TransactionTemplate(manager);
+        this.transaction.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
-    record Job(String id, String uploadId, String mode, String status, String stage, int completedStages, String errorCode) {}
+    record Job(String id, String uploadId, String mode, String status, String stage, int completedStages, String errorCode, int versionNumber, int attemptNumber) {}
     record Submission(Job job, boolean created) {}
     record Analysis(String format, int width, int height, boolean imageAnalyzed) {}
     record FeatureCard(Analysis observedMetadata, List<String> visualAnchors, Character fictionalCharacter) {}
@@ -53,30 +55,75 @@ final class GenerationService {
 
     Submission submit(long ownerId, String uploadId, String mode) {
         if (!MODE.equals(mode) || !validId(uploadId)) throw new InvalidGeneration();
+        return transaction.execute(ignored -> {
+            lockUpload(ownerId, uploadId);
+            return version(ownerId, uploadId, 1);
+        });
+    }
+
+    private void lockUpload(long owner, String upload) {
+        if (db.queryForList("SELECT id FROM uploads WHERE id=? AND owner_user_id=? AND storage_state='READY' FOR UPDATE", String.class, upload, owner).isEmpty()) throw new NotFound();
+    }
+
+    private Submission version(long owner, String upload, int number) {
+        var existing = db.queryForList("SELECT id FROM generation_jobs WHERE owner_user_id=? AND upload_id=? AND mode=? AND template_version=? AND version_number=?", String.class, owner, upload, MODE, TEMPLATE, number);
+        if (!existing.isEmpty()) return new Submission(find(owner, existing.getFirst()), false);
         String id = UUID.randomUUID().toString();
-        try {
-            int inserted = db.update("""
-                INSERT INTO generation_jobs (id,owner_user_id,upload_id,mode,template_version,status,current_stage)
-                SELECT ?,owner_user_id,id,?,?,'QUEUED','ANALYSIS' FROM uploads
-                WHERE id=? AND owner_user_id=? AND storage_state='READY'
-                """, id, MODE, TEMPLATE, uploadId, ownerId);
-            if (inserted == 0) throw new NotFound();
-            return new Submission(find(ownerId, id), true);
-        } catch (DuplicateKeyException e) {
-            var existing = db.query("SELECT id FROM generation_jobs WHERE owner_user_id=? AND upload_id=? AND mode=? AND template_version=?",
-                (rs, n) -> rs.getString(1), ownerId, uploadId, MODE, TEMPLATE).stream().findFirst();
-            if (existing.isEmpty()) throw e;
-            return new Submission(find(ownerId, existing.get()), false);
-        }
+        db.update("INSERT INTO generation_jobs (id,owner_user_id,upload_id,mode,template_version,status,current_stage,version_number) VALUES (?,?,?,?,?,'QUEUED','ANALYSIS',?)", id, owner, upload, MODE, TEMPLATE, number);
+        return new Submission(find(owner, id), true);
+    }
+
+    Submission regenerate(long owner, String id) {
+        return transaction.execute(ignored -> {
+            Job base = requireJob(owner, id);
+            lockUpload(owner, base.uploadId());
+            base = requireJob(owner, id);
+            if (!"SUCCEEDED".equals(base.status())) throw new NotReady();
+            return version(owner, base.uploadId(), Math.addExact(base.versionNumber(), 1));
+        });
+    }
+
+    private Job requireJob(long owner, String id) {
+        Job job = find(owner, id);
+        if (job == null) throw new NotFound();
+        return job;
+    }
+
+    Job retry(long owner, String id, int attempt) {
+        if (attempt < 1) throw new InvalidGeneration();
+        return transaction.execute(ignored -> {
+            Job job = requireJob(owner, id);
+            lockUpload(owner, job.uploadId());
+            db.queryForList("SELECT id FROM generation_jobs WHERE id=? AND owner_user_id=? FOR UPDATE", String.class, id, owner);
+            job = requireJob(owner, id);
+            if (attempt < job.attemptNumber()) return job;
+            if (attempt != job.attemptNumber() || !List.of("FAILED", "CANCELLED").contains(job.status())) throw new NotReady();
+            int start = resumeIndex(id, job.stage());
+            db.update("UPDATE generation_jobs SET status='QUEUED',current_stage=?,error_code=NULL,attempt_number=attempt_number+1 WHERE id=?", STAGES.get(start), id);
+            return requireJob(owner, id);
+        });
+    }
+
+    Job cancel(long owner, String id) {
+        return transaction.execute(ignored -> {
+            Job job = requireJob(owner, id);
+            lockUpload(owner, job.uploadId());
+            db.update("UPDATE generation_jobs SET status=CASE WHEN status='QUEUED' THEN 'CANCELLED' ELSE 'CANCEL_REQUESTED' END WHERE id=? AND owner_user_id=? AND status IN ('QUEUED','RUNNING')", id, owner);
+            return requireJob(owner, id);
+        });
     }
 
     static boolean validId(String id) { return id != null && id.matches("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"); }
 
     List<Job> list(long ownerId) {
-        return db.query("SELECT id,upload_id,mode,status,current_stage,error_code,(SELECT COUNT(*) FROM generation_stage_results r WHERE r.job_id=g.id) FROM generation_jobs g WHERE owner_user_id=? ORDER BY created_at DESC", (rs, n) -> new Job(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5), rs.getInt(7), rs.getString(6)), ownerId);
+        return db.query(JOB_SELECT + " WHERE g.owner_user_id=? ORDER BY created_at DESC,id DESC", GenerationService::mapJob, ownerId);
     }
     Job find(long ownerId, String id) {
-        return db.query("SELECT id,upload_id,mode,status,current_stage,error_code,(SELECT COUNT(*) FROM generation_stage_results r WHERE r.job_id=g.id) FROM generation_jobs g WHERE id=? AND owner_user_id=?", (rs, n) -> new Job(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5), rs.getInt(7), rs.getString(6)), id, ownerId).stream().findFirst().orElse(null);
+        return db.query(JOB_SELECT + " WHERE g.id=? AND g.owner_user_id=?", GenerationService::mapJob, id, ownerId).stream().findFirst().orElse(null);
+    }
+    private static final String JOB_SELECT = "SELECT id,upload_id,mode,status,current_stage,error_code,(SELECT COUNT(*) FROM generation_stage_results r WHERE r.job_id=g.id),version_number,attempt_number FROM generation_jobs g";
+    private static Job mapJob(java.sql.ResultSet rs, int n) throws java.sql.SQLException {
+        return new Job(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5), rs.getInt(7), rs.getString(6), rs.getInt(8), rs.getInt(9));
     }
     Story story(long ownerId, String id) {
         return db.query("""
@@ -99,66 +146,127 @@ final class GenerationService {
             default -> throw new NotFound();
         };
     }
-    private Optional<String> claim() {
+    private record Claim(String id, String token, String stage) {}
+    private Optional<Claim> claim() {
+        db.update("UPDATE generation_jobs SET status=CASE WHEN status='CANCEL_REQUESTED' THEN 'CANCELLED' ELSE 'QUEUED' END, active_slot=NULL, execution_token=NULL, lease_until=NULL WHERE status IN ('RUNNING','CANCEL_REQUESTED') AND lease_until<=CURRENT_TIMESTAMP(6)");
         if (db.queryForObject("SELECT COUNT(*) FROM generation_jobs WHERE active_slot='ACTIVE'", Integer.class) > 0) return Optional.empty();
         var next = db.query("SELECT id FROM generation_jobs WHERE status='QUEUED' ORDER BY created_at,id LIMIT 1", (rs, n) -> rs.getString(1)).stream().findFirst();
         if (next.isEmpty()) return Optional.empty();
         try {
-            return db.update("UPDATE generation_jobs SET status='RUNNING',active_slot='ACTIVE',current_stage='ANALYSIS' WHERE id=? AND status='QUEUED'", next.get()) == 1 ? next : Optional.empty();
+            return transaction.execute(ignored -> {
+                String id = next.get(), token = UUID.randomUUID().toString();
+                if (db.update("UPDATE generation_jobs SET status='RUNNING',active_slot='ACTIVE',execution_token=?,lease_until=TIMESTAMPADD(SECOND,10,CURRENT_TIMESTAMP(6)) WHERE id=? AND status='QUEUED'", token, id) != 1) return Optional.empty();
+                String stage = db.queryForObject("SELECT current_stage FROM generation_jobs WHERE id=?", String.class, id);
+                int start = resumeIndex(id, stage);
+                db.update("UPDATE generation_jobs SET current_stage=? WHERE id=?", STAGES.get(start), id);
+                return Optional.of(new Claim(id, token, STAGES.get(start)));
+            });
         } catch (DuplicateKeyException e) { return Optional.empty(); }
     }
+    // A missing, invalid or failed stage invalidates its dependent suffix. Committed valid prefix stays untouched.
+    private int resumeIndex(String id, String stage) {
+        int limit = STAGES.indexOf(stage);
+        if (limit < 0) limit = 0;
+        int start = 0;
+        for (; start < limit; start++) {
+            String candidate = STAGES.get(start);
+            var rows = db.queryForList("SELECT result_json FROM generation_stage_results WHERE job_id=? AND stage=?", String.class, id, candidate);
+            if (rows.isEmpty() || !validResult(candidate, rows.getFirst())) break;
+        }
+        for (int i = start; i < STAGES.size(); i++) db.update("DELETE FROM generation_stage_results WHERE job_id=? AND stage=?", id, STAGES.get(i));
+        return start;
+    }
+    private boolean validResult(String stage, String value) {
+        try {
+            var result = json.readTree(value);
+            var data = result.path("data");
+            return MODE.equals(result.path("source").asText()) && TEMPLATE.equals(result.path("template").asText()) && !data.isMissingNode() && !data.isNull()
+                && switch (stage) {
+                    case "ANALYSIS" -> data.path("width").asInt() > 0 && data.path("height").asInt() > 0 && data.path("imageAnalyzed").isBoolean() && !data.path("imageAnalyzed").asBoolean();
+                    case "FEATURE_CARD" -> data.path("visualAnchors").isArray() && data.path("fictionalCharacter").isObject();
+                    case "PLAN" -> data.isArray() && data.size() == 6;
+                    case "SCRIPT" -> validStory(json.treeToValue(data, Story.class));
+                    case "QUALITY" -> data.path("passed").asBoolean(false);
+                    case "VISUALS" -> data.path("backgrounds").isArray() && data.path("characters").isArray() && data.path("events").isArray();
+                    default -> false;
+                };
+        } catch (Exception e) { return false; }
+    }
+
+    private JsonNode stageData(String id, String stage) throws JsonProcessingException {
+        return json.readTree(db.queryForObject("SELECT result_json FROM generation_stage_results WHERE job_id=? AND stage=?", String.class, id, stage)).path("data");
+    }
     private void workOnce() {
-        try { claim().ifPresent(this::run); }
+        try {
+            // A connection-scoped database lock prevents overlapping live workers even if a lease expires.
+            db.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+                try (var statement = connection.createStatement(); var result = statement.executeQuery("SELECT GET_LOCK(CONCAT(DATABASE(), ':yyy_generation'), 0)")) {
+                    if (!result.next() || result.getInt(1) != 1) return null;
+                }
+                try { claim().ifPresent(this::run); }
+                finally { try (var statement = connection.createStatement()) { statement.executeQuery("SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':yyy_generation'))").close(); } }
+                return null;
+            });
+        }
         catch (RuntimeException e) { LOG.warn("Mock generation poll failed: {}", e.getClass().getSimpleName()); }
     }
-    private void run(String id) {
+    private void run(Claim claim) {
+        String id = claim.id();
         try {
-            Story story = buildStory();
-            Analysis analysis = db.queryForObject("""
-                SELECT u.detected_format,u.width,u.height FROM generation_jobs g JOIN uploads u
-                  ON u.id=g.upload_id AND u.owner_user_id=g.owner_user_id
-                WHERE g.id=? AND u.storage_state='READY'
-                """, (rs, n) -> new Analysis(rs.getString(1), rs.getInt(2), rs.getInt(3), false), id);
-            for (int index = 0; index < STAGES.size(); index++) {
+            for (int index = STAGES.indexOf(claim.stage()); index < STAGES.size(); index++) {
                 String stage = STAGES.get(index);
                 String next = STAGES.get(Math.min(index + 1, STAGES.size() - 1));
                 Thread.sleep(Duration.ofMillis(90));
+                Story script = switch (stage) {
+                    case "QUALITY", "READY" -> json.treeToValue(stageData(id, "SCRIPT"), Story.class);
+                    default -> null;
+                };
+                boolean failed = "QUALITY".equals(stage) && !validStory(script);
                 Object data = switch (stage) {
-                    case "ANALYSIS" -> analysis;
-                    case "FEATURE_CARD" -> new FeatureCard(analysis, List.of("示例红灯外壳", "金色提环"), story.character());
-                    case "PLAN" -> story.scenes().stream().map(s -> Map.of("id", s.id(), "title", s.title())).toList();
-                    case "SCRIPT" -> story;
-                    case "QUALITY" -> Map.of("passed", validStory(story), "check", "MOCK_STRUCTURE");
+                    case "ANALYSIS" -> db.queryForObject("""
+                        SELECT u.detected_format,u.width,u.height FROM generation_jobs g JOIN uploads u
+                          ON u.id=g.upload_id AND u.owner_user_id=g.owner_user_id
+                        WHERE g.id=? AND u.storage_state='READY'
+                        """, (rs, n) -> new Analysis(rs.getString(1), rs.getInt(2), rs.getInt(3), false), id);
+                    case "FEATURE_CARD" -> new FeatureCard(json.treeToValue(stageData(id, "ANALYSIS"), Analysis.class), List.of("示例红灯外壳", "金色提环"), new Character("灯灵", "引路者"));
+                    case "PLAN" -> buildStory().scenes().stream().map(s -> Map.of("id", s.id(), "title", s.title())).toList();
+                    case "SCRIPT" -> buildStory();
+                    case "QUALITY" -> Map.of("passed", !failed, "check", "MOCK_STRUCTURE");
                     case "VISUALS" -> Map.of("backgrounds", List.of("forest", "moon"), "characters", List.of("lantern"), "events", List.of("starfire"));
-                    case "READY" -> Map.of("sceneCount", story.scenes().size());
+                    case "READY" -> Map.of("sceneCount", script.scenes().size());
                     default -> throw new IllegalStateException("Unknown mock stage");
                 };
-                boolean failed = "QUALITY".equals(stage) && !validStory(story);
                 String result = json.writeValueAsString(Map.of("source", MODE, "template", TEMPLATE, "data", data));
-                String publication = "READY".equals(stage) ? json.writeValueAsString(story) : null;
-                transaction.executeWithoutResult(ignored -> {
+                String publication = "READY".equals(stage) ? json.writeValueAsString(script) : null;
+                boolean committed = Boolean.TRUE.equals(transaction.execute(ignored -> {
+                    // Lock and fence the attempt before any insert. A deleted, cancelled or superseded task cannot publish.
+                    if (db.update("UPDATE generation_jobs SET lease_until=TIMESTAMPADD(SECOND,10,CURRENT_TIMESTAMP(6)) WHERE id=? AND execution_token=? AND status='RUNNING' AND current_stage=?", id, claim.token(), stage) != 1) {
+                        finish(claim, "CANCELLED", null, "CANCEL_REQUESTED");
+                        return false;
+                    }
                     db.update("INSERT INTO generation_stage_results (job_id,stage,result_json) VALUES (?,?,?)", id, stage, result);
                     if (publication != null) {
                         db.update("INSERT INTO generation_stories (job_id,story_json) VALUES (?,?)", id, publication);
-                        finish(id, "SUCCEEDED", null);
+                        requireChanged(finish(claim, "SUCCEEDED", null, "RUNNING"));
                     } else if (failed) {
-                        finish(id, "FAILED", "MOCK_CONTRACT_FAILED");
+                        requireChanged(finish(claim, "FAILED", "MOCK_CONTRACT_FAILED", "RUNNING"));
                     } else {
-                        requireChanged(db.update("UPDATE generation_jobs SET current_stage=? WHERE id=? AND status='RUNNING'", next, id));
+                        requireChanged(db.update("UPDATE generation_jobs SET current_stage=? WHERE id=? AND execution_token=? AND status='RUNNING'", next, id, claim.token()));
                     }
-                });
-                if (failed) return;
+                    return true;
+                }));
+                if (!committed || failed) return;
             }
         } catch (InterruptedException e) {
-            finish(id, "FAILED", "SIMULATION_FAILED");
+            // Leave the durable lease for restart recovery on shutdown.
             Thread.currentThread().interrupt();
         } catch (JsonProcessingException | RuntimeException e) {
-            LOG.warn("Mock generation failed: job={}, errorType={}", id, e.getClass().getSimpleName());
-            finish(id, "FAILED", "SIMULATION_FAILED");
+            if (finish(claim, "FAILED", "SIMULATION_FAILED", "RUNNING") == 1) LOG.warn("Mock generation failed: {}", e.getClass().getSimpleName());
+            else finish(claim, "CANCELLED", null, "CANCEL_REQUESTED");
         }
     }
-    private void finish(String id, String status, String errorCode) {
-        requireChanged(db.update("UPDATE generation_jobs SET status=?,error_code=?,active_slot=NULL WHERE id=? AND status='RUNNING'", status, errorCode, id));
+    private int finish(Claim claim, String status, String errorCode, String expected) {
+        return db.update("UPDATE generation_jobs SET status=?,error_code=?,active_slot=NULL,execution_token=NULL,lease_until=NULL WHERE id=? AND execution_token=? AND status=?", status, errorCode, claim.id(), claim.token(), expected);
     }
     private static void requireChanged(int rows) { if (rows != 1) throw new IllegalStateException("Mock job lost its running state"); }
 

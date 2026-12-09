@@ -1,26 +1,28 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ArrowLeft, ChevronRight, Play, RefreshCw } from 'lucide-vue-next'
+import { ArrowLeft, ChevronRight, Play, RefreshCw, RotateCcw, Trash2, X } from 'lucide-vue-next'
 
-const props = defineProps({ uploads: { type: Array, required: true }, call: { type: Function, required: true } })
+const props = defineProps({ uploads: { type: Array, required: true }, call: { type: Function, required: true }, reloadUploads: { type: Function, required: true } })
 const emit = defineEmits(['session-expired'])
 const jobs = ref([])
 const uploadId = ref('')
 const busy = ref(false)
 const error = ref('')
+const notice = ref('')
 const story = ref(null)
 const readingId = ref('')
 const sceneIndex = ref(0)
 const lineIndex = ref(0)
 const missing = ref({})
 const stageNames = { ANALYSIS: '图片元数据', FEATURE_CARD: '示例特征卡', PLAN: '剧情规划', SCRIPT: '场景剧本', QUALITY: '结构检查', VISUALS: '示例图', READY: '阅读准备' }
-const statusNames = { QUEUED: '排队中', RUNNING: '生成中', FAILED: '生成失败', SUCCEEDED: '已完成' }
+const statusNames = { QUEUED: '排队中', RUNNING: '生成中', FAILED: '生成失败', SUCCEEDED: '已完成', CANCEL_REQUESTED: '取消中', CANCELLED: '已取消' }
 const choices = computed(() => props.uploads.filter(upload => !jobs.value.some(job => job.uploadId === upload.id)))
 const selected = computed(() => choices.value.find(item => item.id === uploadId.value)?.id ?? choices.value[0]?.id ?? '')
 const scene = computed(() => story.value?.scenes[sceneIndex.value])
 const line = computed(() => scene.value?.lines[lineIndex.value])
 const ended = computed(() => scene.value && sceneIndex.value === story.value.scenes.length - 1 && lineIndex.value === scene.value.lines.length - 1)
-let timer, disposed = false, loading = false
+let timer, disposed = false, loading
+const deletion = ref([])
 
 function showError(e) {
   if (e.status === 401) emit('session-expired')
@@ -28,17 +30,50 @@ function showError(e) {
 }
 
 async function refresh() {
-  if (disposed || loading) return
+  if (disposed) return
+  if (loading) await loading
+  if (disposed) return
+  if (loading) return loading
   clearTimeout(timer)
-  loading = true
+  loading = loadHistory()
+  try { await loading } finally { loading = null }
+}
+
+async function loadHistory() {
   try {
-    const items = await props.call('/generation')
+    const [items, pending] = await Promise.all([props.call('/generation'), props.call('/generation/deletions')])
     if (disposed) return
     jobs.value = items
-    error.value = ''
-    if (items.some(item => ['QUEUED', 'RUNNING'].includes(item.status))) timer = setTimeout(refresh, 400)
+    deletion.value = pending
+    if (items.some(item => ['QUEUED', 'RUNNING', 'CANCEL_REQUESTED'].includes(item.status))) timer = setTimeout(refresh, 400)
   } catch (e) { if (!disposed) showError(e) }
-  finally { loading = false }
+}
+
+async function action(path, body, message) {
+  if (busy.value) return
+  busy.value = true
+  notice.value = error.value = ''
+  try { await props.call(path, body, 'POST'); notice.value = message; await refresh() }
+  catch (e) { if (!disposed) showError(e) }
+  finally { busy.value = false }
+}
+
+function retry(job) { return action(`/generation/${job.id}/retry`, { attemptNumber: job.attemptNumber }, '已重新排队，将复用有效阶段。') }
+function cancel(job) { return action(`/generation/${job.id}/cancel`, null, '已提交取消请求。') }
+function regenerate(job) { return action(`/generation/${job.id}/regenerate`, null, '已创建新版本，旧版本仍保留。') }
+async function removeWork(uploadId, retrying = false) {
+  if (busy.value || (!retrying && !window.confirm('将删除原图及其全部故事版本，且无法恢复。继续吗？'))) return
+  busy.value = true
+  notice.value = error.value = ''
+  try {
+    await props.call(`/generation/works/${uploadId}`, null, 'DELETE')
+    notice.value = '作品及原图已删除。'
+  } catch (e) { if (!disposed) showError(e) }
+  finally {
+    try { if (!disposed) await Promise.all([refresh(), props.reloadUploads()]) }
+    catch (e) { if (!disposed) showError(e) }
+    finally { busy.value = false }
+  }
 }
 
 async function generate() {
@@ -46,11 +81,8 @@ async function generate() {
   busy.value = true
   error.value = ''
   try {
-    const { job } = await props.call('/generation', { uploadId: selected.value, mode: 'MOCK' }, 'POST')
-    if (disposed) return
-    jobs.value = [job, ...jobs.value.filter(item => item.id !== job.id)]
-    clearTimeout(timer)
-    timer = setTimeout(refresh, 400)
+    await props.call('/generation', { uploadId: selected.value, mode: 'MOCK' }, 'POST')
+    await refresh()
   } catch (e) { if (!disposed) showError(e) }
   finally { busy.value = false }
 }
@@ -86,6 +118,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
       <span class="mock-badge">{{ story ? '模拟作品' : '模拟模式' }}</span>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
     <template v-if="!story">
       <p class="hint">使用固定的示例图文，不分析原图，也不调用模型。</p>
       <form v-if="choices.length" class="mock-form" @submit.prevent="generate">
@@ -96,16 +129,24 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <button class="primary" :disabled="busy"><Play :size="17" aria-hidden="true" />生成模拟故事</button>
       </form>
       <div class="mock-toolbar queue-heading">
-        <h3>生成进度</h3>
+        <h3>任务与作品历史</h3>
         <button type="button" class="secondary" aria-label="刷新生成进度" title="刷新生成进度" @click="refresh"><RefreshCw :size="17" aria-hidden="true" /></button>
       </div>
       <p v-if="!jobs.length" class="hint">暂无任务。</p>
       <article v-for="job in jobs" :key="job.id" class="mock-job" :data-status="job.status">
-        <strong>{{ uploads.find(item => item.id === job.uploadId)?.filename ?? '模拟故事' }}</strong>
+        <strong>{{ uploads.find(item => item.id === job.uploadId)?.filename ?? '模拟故事' }} · 第 {{ job.versionNumber }} 版 · 第 {{ job.attemptNumber }} 次</strong>
         <p>{{ statusNames[job.status] }} · {{ stageNames[job.stage] }} · {{ job.completedStages }}/7</p>
         <progress :value="job.completedStages" max="7" aria-label="模拟生成阶段"></progress>
         <p v-if="job.errorCode" class="error">{{ job.errorCode === 'MOCK_CONTRACT_FAILED' ? '示例内容未通过结构检查，未发布作品。' : '模拟生成未完成，未发布作品。' }}</p>
         <button v-if="job.status === 'SUCCEEDED'" class="secondary" :disabled="busy" @click="open(job)"><Play :size="17" aria-hidden="true" />进入舞台</button>
+        <button v-if="job.status === 'SUCCEEDED'" class="secondary" :disabled="busy" @click="regenerate(job)"><RotateCcw :size="17" aria-hidden="true" />重生成</button>
+        <button v-if="['QUEUED','RUNNING'].includes(job.status)" class="secondary" :disabled="busy" @click="cancel(job)"><X :size="17" aria-hidden="true" />取消</button>
+        <button v-if="['FAILED','CANCELLED'].includes(job.status)" class="secondary" :disabled="busy" @click="retry(job)"><RefreshCw :size="17" aria-hidden="true" />重试</button>
+        <button class="danger" :disabled="busy" @click="removeWork(job.uploadId)"><Trash2 :size="17" aria-hidden="true" />删除作品</button>
+      </article>
+      <article v-for="item in deletion" :key="item.uploadId" class="mock-job deletion-item">
+        <strong>删除清理待完成</strong><p>{{ item.errorCode ? '原图清理失败' : '原图尚待清理' }} · 已尝试 {{ item.attempts }} 次</p>
+        <button class="danger" :disabled="busy" @click="removeWork(item.uploadId, true)"><Trash2 :size="17" aria-hidden="true" />重试清理</button>
       </article>
     </template>
     <template v-else>
@@ -146,6 +187,9 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
 .mock-job { border-top: 1px solid #d8e1db; padding: 12px 0; overflow-wrap: anywhere; }
 .mock-job p { margin: 6px 0; }
 .mock-job progress { display: block; max-width: 100%; margin-bottom: 10px; accent-color: #24665b; }
+.mock-job button { margin: 4px 6px 0 0; }
+.danger { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 16px; border: 1px solid #842f2a; color: #842f2a; background: transparent; }
+.danger:hover { background: #faeae7; }
 .mock-stage { border: 1px solid #243d42; background: #172a32; color: #fff; }
 .mock-visual { position: relative; display: grid; place-items: center; width: 100%; min-height: 160px; aspect-ratio: 2.45; overflow: hidden; }
 .mock-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }

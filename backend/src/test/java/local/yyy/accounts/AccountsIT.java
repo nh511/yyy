@@ -230,6 +230,66 @@ class AccountsIT {
         assertThat(get(path + "/" + idA + "/assets/unknown", a).statusCode()).isEqualTo(404);
     }
 
+    @Test void lifecycleHttpPreservesPublishedVersionsAndFencesOtherOwners() throws Exception {
+        String a = userSession(name()), b = userSession(name());
+        String csrfA = cookie(get("/api/auth/csrf", a), "XSRF-TOKEN");
+        String csrfB = cookie(get("/api/auth/csrf", b), "XSRF-TOKEN");
+        String tokenA = csrfA.split("=", 2)[1], tokenB = csrfB.split("=", 2)[1];
+        String cookiesA = a + "; " + csrfA, cookiesB = b + "; " + csrfB;
+        String root = "/api/generation";
+        var original = multipart(cookiesA, tokenA, "image/png", UploadCompensationIT.PNG);
+        assertThat(original.statusCode()).isEqualTo(201);
+        String upload = read(original).at("/upload/id").asText();
+        String work = root + "/works/" + upload;
+        var first = request(root, "POST", json.writeValueAsString(Map.of("uploadId", upload, "mode", "MOCK")), cookiesA, tokenA, null);
+        assertThat(first.statusCode()).isEqualTo(202);
+        String v1 = read(first).at("/job/id").asText();
+        try {
+            awaitStatus(v1, "SUCCEEDED");
+            for (var action : List.of("regenerate", "retry", "cancel")) {
+                assertThat(request(root + "/" + v1 + "/" + action, "POST", action.equals("retry") ? "{\"attemptNumber\":1}" : null, cookiesB, tokenB, null).statusCode()).isEqualTo(404);
+            }
+            assertThat(request(work, "DELETE", null, cookiesA, null, null).statusCode()).isEqualTo(403);
+            assertThat(request(work, "DELETE", null, cookiesB, tokenB, null).statusCode()).isEqualTo(404);
+            assertThat(get(root + "/" + v1 + "/assets/forest", b).statusCode()).isEqualTo(404);
+            String next = root + "/" + v1 + "/regenerate";
+            String v2;
+            try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                var x = pool.submit(() -> request(next, "POST", null, cookiesA, tokenA, null));
+                var y = pool.submit(() -> request(next, "POST", null, cookiesA, tokenA, null));
+                var one = x.get(); var two = y.get();
+                assertThat(List.of(one.statusCode(), two.statusCode())).containsExactlyInAnyOrder(202, 200);
+                v2 = read(one).at("/job/id").asText();
+                assertThat(read(two).at("/job/id").asText()).isEqualTo(v2).isNotEqualTo(v1);
+                assertThat(read(one).at("/job/versionNumber").asInt()).isEqualTo(2);
+            }
+            assertThat(get(root + "/" + v1 + "/story", a).statusCode()).isEqualTo(200);
+            awaitStatus(v2, "SUCCEEDED");
+            assertThat(read(get(root, a))).hasSize(2);
+            assertThat(read(get(root, b))).isEmpty();
+            assertThat(get(root + "/" + v2 + "/story", a).statusCode()).isEqualTo(200);
+            assertThat(request(work, "DELETE", null, cookiesA, tokenA, null).statusCode()).isEqualTo(204);
+            assertThat(get("/api/uploads/" + upload + "/content", a).statusCode()).isEqualTo(404);
+            assertThat(get(root + "/" + v1 + "/story", a).statusCode()).isEqualTo(404);
+            assertThat(get(root + "/" + v2 + "/assets/forest", a).statusCode()).isEqualTo(404);
+            assertThat(read(get(root, a))).isEmpty();
+            assertThat(read(get(root + "/deletions", a))).isEmpty();
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM generation_stories WHERE job_id IN (?,?)", Integer.class, v1, v2)).isZero();
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM generation_stage_results WHERE job_id IN (?,?)", Integer.class, v1, v2)).isZero();
+        } finally { request(work, "DELETE", null, cookiesA, tokenA, null); }
+    }
+
+    private void awaitStatus(String id, String status) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+        String actual;
+        do {
+            actual = db.queryForObject("SELECT status FROM generation_jobs WHERE id=?", String.class, id);
+            if (status.equals(actual)) return;
+            Thread.sleep(40);
+        } while (System.nanoTime() < deadline);
+        assertThat(actual).isEqualTo(status);
+    }
+
     private HttpResponse<String> multipart(String cookies, String token, String mime, byte[]... files) throws Exception {
         String boundary = "t002-" + UUID.randomUUID();
         var body = new java.io.ByteArrayOutputStream();
