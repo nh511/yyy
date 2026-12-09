@@ -20,3 +20,15 @@ spring:
   jackson:
     deserialization:
       fail-on-unknown-properties: true
+  servlet:
+    multipart:
+      max-file-size: 10500000B
+      max-request-size: 10600000B
+      file-size-threshold: 0B
+      location: ${YYY_UPLOAD_TMP_DIR:${java.io.tmpdir}}
+yyy:
+  storage:
+    endpoint: ${YYY_STORAGE_ENDPOINT:http://127.0.0.1:9000}
+    access-key: ${YYY_STORAGE_ACCESS_KEY:}
+    secret-key: ${YYY_STORAGE_SECRET_KEY:}
+    bucket: ${YYY_STORAGE_BUCKET:yyy-uploads}

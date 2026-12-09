@@ -32,7 +32,7 @@ npm.cmd --version
 Get-Command java,javac,mvn,mysql,docker,minio -ErrorAction SilentlyContinue
 ```
 
-无 .git 时失败是已知事实，不自动初始化来隐藏；Q11 确认后再安排 Git 操作。远端若有文件先比较，不覆盖本轮文档。
+上表的无 `.git` 是 bootstrap 历史。恢复时重新检查现有仓库，不重复初始化，不用克隆覆盖当前目录。
 
 ```powershell
 $env:GIT_TERMINAL_PROMPT='0'
@@ -40,7 +40,15 @@ $env:GCM_INTERACTIVE='Never'
 git -c credential.interactive=never -c http.connectTimeout=10 -c http.timeout=20 ls-remote --symref https://github.com/nh511/yyy.git HEAD 'refs/heads/*'
 ```
 
-前轮远端超时、本轮成功无 refs；连通性会变化。不要把凭据写进 URL 或日志。
+历史检查曾超时，也曾成功但未返回引用。每次同步前重新查询，不把旧结果当成实时状态。不要把凭据写进 URL 或日志。
+
+## GitHub 同步
+
+正式远程为 `https://github.com/nh511/yyy.git`；已核实的本地分支为 `master`。推送前复核 `origin` 的读取和推送地址及目标分支。首推时检查仓库可见性是否符合预期；无法确认时停下，不擅自变更可见性。
+
+- T001 已有独立基线提交。按 [T001 回填提示词](docs/contracts/T001-account-slice.md#t001-github-回填提示词) 审阅并只推送该提交，不碰暂存区或 T002 修改。
+- 后续任务通过验收后，审阅暂存差异、运行 `git diff --cached --check`，创建独立提交。用显式目标分支的普通 push，只同步已审核的提交；禁止强推、推送全部分支/标签或覆盖未知历史。
+- 用 `git ls-remote origin refs/heads/master`（或已确认的目标分支）核对远端提交。记录本地 SHA、远端 SHA、分支及结果。推送失败保留本地提交和工作区，记录阻挡；不把本地验收、同步和发布混为一谈。
 
 ## 安装与运行前
 - T001 提 Q01—Q04：版本/安装、认证会话/安全/监听、用户名密码、API/表/迁移，批准后才安装编码。
@@ -89,7 +97,7 @@ npm.cmd run dev
 - 现场风险：Flyway 对 MySQL 8.4 报版本支持提示，本机 V1/V2 首次迁移、后续校验与重启皆已实测通过；升级依赖前须重跑。PowerShell 进程内的 JDK 临时目录设置使 Windows Selector 可用，未修改系统设置。
 
 ## 后续环境项
-MinIO 的版本、启动停止、恢复、配置和真实存储门禁留待 T002 确认与实测。
+T002 本机 MinIO Server RELEASE.2025-09-07T16-13-09Z、mc RELEASE.2025-08-13T08-35-41Z，Windows x64 官方 GitHub release 资产已校验，在 `.local/tools/minio/`，数据 `.local/minio-instance/`。社区项目已归档，无安全维护；仅当前回环验收使用。用 PowerShell 7，从根目录运行 `scripts/minio-local.ps1 Start`、首次 `scripts/minio-local.ps1 Provision`、`scripts/t002-start-backend.ps1`；Vite 启动同 T001。凭据 DPAPI 文件 `.local/minio-credentials.clixml`，不进 Git。独立测试模式用 `scripts/t002-start-backend.ps1 -Test`（先停止开发后端），故障验收使用 `scripts/t002-storage-fault-check.ps1`；会停止/恢复项目 MinIO 和测试后端，仅在无人使用实例时运行。结束后 `scripts/t002-start-backend.ps1 -Stop -Test` 并恢复开发后端。T002 与 G1 已通过，最终命令与限制见证据。
 
 模型模式/地址/凭据注入须明确；样例只有占位值，真实 Key 不进 Git/前端/日志。无 Key 显式模拟，真实启用前批准服务/政策/预算。
 

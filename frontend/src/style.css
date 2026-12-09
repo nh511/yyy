@@ -33,3 +33,12 @@ button:disabled { opacity: .65; cursor: wait; }
 .identity { border-block: 1px solid #d8e1db; margin: 0 0 24px; padding: 16px 0; }
 .identity dt { color: #46605a; font-size: 14px; }
 .identity dd { margin: 5px 0 0; font-size: 22px; font-weight: 700; overflow-wrap: anywhere; }
+.upload-section { margin: 28px 0; border-block: 1px solid #d8e1db; padding: 20px 0; }
+.upload-section h2 { margin: 0 0 16px; font-size: 20px; }
+.upload-form { display: grid; gap: 8px; }
+.upload-form input[type="file"] { padding: 8px; min-height: 48px; }
+.upload-list { display: grid; gap: 12px; margin-top: 20px; }
+.upload-item { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; align-items: center; }
+.upload-item img { width: 96px; height: 96px; object-fit: contain; border: 1px solid #d8e1db; background: #fff; }
+.upload-item strong, .upload-item span { display: block; overflow-wrap: anywhere; }
+.upload-item span { margin-top: 4px; color: #46605a; font-size: 13px; }

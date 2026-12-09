@@ -7,6 +7,7 @@
 | [acceptance.md](acceptance.md) | 已确认验收层，部分量化待测 | 全部任务/最终验收 |
 | [generation-and-data.md](generation-and-data.md) | 已确认生成、隔离与生命周期红线；接口未定 | T002—T012 |
 | [T001-account-slice.md](T001-account-slice.md) | 首切片验收；安全/API/表结构方案待批准 | T001、T002 |
+| [T002-upload-storage.md](T002-upload-storage.md) | Q05 已确认；T002/G1 已通过 | T002、T003、T008 |
 
 后续按任务新增最小必要的认证 API/数据表、上传存储、剧本状态、任务幂等/删除、模型适配与实验协议，不在 bootstrap 虚构路由或表结构。
 

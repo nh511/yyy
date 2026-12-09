@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { BookOpen, LogIn, LogOut, UserPlus, Eye, EyeOff } from 'lucide-vue-next'
+import { BookOpen, LogIn, LogOut, UserPlus, Eye, EyeOff, UploadCloud } from 'lucide-vue-next'
 
 const route = ref(location.pathname)
 const user = ref(null)
@@ -11,6 +11,10 @@ const busy = ref(false)
 const checking = ref(true)
 const error = ref('')
 const notice = ref('')
+const uploads = ref([])
+const selectedFile = ref(null)
+const uploadBusy = ref(false)
+const uploadError = ref('')
 const registering = computed(() => route.value === '/register')
 
 function move(path, replace = false) {
@@ -20,6 +24,7 @@ function move(path, replace = false) {
   visible.value = false
   error.value = ''
   notice.value = ''
+  uploadError.value = ''
 }
 
 async function call(path, body, method = 'GET') {
@@ -45,6 +50,9 @@ function settingsForGet() { return { cache: 'no-store', credentials: 'same-origi
 
 async function checkRoute() {
   user.value = null
+  uploads.value = []
+  selectedFile.value = null
+  uploadError.value = ''
   if (route.value !== '/app') {
     checking.value = false
     if (!['/login', '/register'].includes(route.value)) move('/login', true)
@@ -53,13 +61,55 @@ async function checkRoute() {
   checking.value = true
   try {
     const result = await call('/me')
-    if (route.value === '/app') user.value = result.user
+    if (route.value === '/app') {
+      user.value = result.user
+      try { await loadUploads() }
+      catch (e) { if (e.status === 401) throw e; uploadError.value = e.message }
+    }
   } catch (e) {
     if (route.value === '/app') {
       if (e.status === 401) move('/login', true)
       else error.value = '无法验证登录状态，请重试。'
     }
   } finally { checking.value = false }
+}
+
+async function loadUploads() {
+  const identity = user.value
+  const response = await fetch('/api/uploads', { cache: 'no-store', credentials: 'same-origin' })
+  if (!response.ok) throw Object.assign(new Error('无法读取图片记录。'), { status: response.status })
+  const items = await response.json()
+  if (user.value === identity && route.value === '/app') uploads.value = items
+}
+
+function chooseFile(event) {
+  selectedFile.value = event.target.files?.[0] || null
+  uploadError.value = ''
+}
+
+async function upload() {
+  if (!selectedFile.value || uploadBusy.value) return
+  uploadBusy.value = true
+  uploadError.value = ''
+  try {
+    const csrf = await fetch('/api/auth/csrf', settingsForGet())
+    if (!csrf.ok) throw new Error('无法取得安全令牌。')
+    const cookie = document.cookie.split('; ').find(item => item.startsWith('XSRF-TOKEN='))
+    if (!cookie) throw new Error('无法取得安全令牌。')
+    const data = new FormData()
+    data.append('file', selectedFile.value)
+    const response = await fetch('/api/uploads', {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store', body: data,
+      headers: { 'X-XSRF-TOKEN': decodeURIComponent(cookie.slice('XSRF-TOKEN='.length)) },
+    })
+    const result = response.headers.get('Content-Type')?.includes('application/json') ? await response.json() : null
+    if (!response.ok) throw new Error(result?.message || '图片上传失败。')
+    selectedFile.value = null
+    document.getElementById('image-file').value = ''
+    await loadUploads()
+    notice.value = '图片已保存。'
+  } catch (e) { uploadError.value = e.message || '图片上传失败，请稍后重试。' }
+  finally { uploadBusy.value = false }
 }
 
 function onBack() {
@@ -90,12 +140,14 @@ async function submit() {
 }
 
 async function logout() {
-  if (busy.value) return
+  if (busy.value || uploadBusy.value) return
   busy.value = true
   error.value = ''
   try {
     await call('/auth/logout', null, 'POST')
     user.value = null
+    uploads.value = []
+    selectedFile.value = null
     username.value = ''
     move('/login', true)
     notice.value = '已退出登录。'
@@ -116,7 +168,25 @@ onUnmounted(() => window.removeEventListener('popstate', onBack))
       <template v-if="user">
         <h1>我的账号</h1>
         <dl class="identity"><dt>当前用户名</dt><dd data-testid="identity">{{ user.username }}</dd></dl>
-        <button class="secondary" :disabled="busy" @click="logout"><LogOut :size="17" aria-hidden="true" />退出登录</button>
+        <section class="upload-section" aria-labelledby="upload-title">
+          <h2 id="upload-title">我的图片</h2>
+          <form class="upload-form" @submit.prevent="upload">
+            <label for="image-file">选择图片</label>
+            <input id="image-file" type="file" accept="image/jpeg,image/png,image/webp" :disabled="uploadBusy" @change="chooseFile" />
+            <p class="hint">JPEG、PNG 或 WebP，最大 10 MB。</p>
+            <p v-if="uploadError" class="error" role="alert">{{ uploadError }}</p>
+            <button class="primary" type="submit" :disabled="uploadBusy || !selectedFile"><UploadCloud :size="18" aria-hidden="true" />{{ uploadBusy ? '保存中…' : '上传图片' }}</button>
+          </form>
+          <div v-if="uploads.length" class="upload-list">
+            <article v-for="item in uploads" :key="item.id" class="upload-item">
+              <img :src="`/api/uploads/${item.id}/content`" :alt="item.filename" loading="lazy" @error="item.previewFailed = true" />
+              <div><strong>{{ item.filename }}</strong><span>{{ item.format }} · {{ item.width }} × {{ item.height }}</span></div>
+              <p v-if="item.previewFailed" class="hint">暂时无法预览，请刷新后重试。</p>
+            </article>
+          </div>
+          <p v-else class="hint">还没有保存的图片。</p>
+        </section>
+        <button class="secondary" :disabled="busy || uploadBusy" @click="logout"><LogOut :size="17" aria-hidden="true" />退出登录</button>
       </template>
       <template v-else><h1>登录状态</h1><button class="secondary" @click="checkRoute">重试</button></template>
       <p v-if="error" role="alert" class="error">{{ error }}</p>

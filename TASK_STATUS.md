@@ -1,11 +1,11 @@
 # 任务状态表
 
-更新：2026-12-07。本表是唯一任务状态来源。TODO 未启动；IN_PROGRESS 执行中；REVIEW 有剩余验收；DONE 全验收有证据；BLOCKED 已启动且被明确条件阻挡。没有启动的任务不因预期依赖标 BLOCKED。
+更新：2026-12-09。本表是唯一任务状态来源。TODO 未启动；IN_PROGRESS 执行中；REVIEW 有剩余验收；DONE 全验收有证据；BLOCKED 已启动且被明确条件阻挡。没有启动的任务不因预期依赖标 BLOCKED。
 
 | ID | 任务 | 状态 | 依赖 | 验收入口 | 证据 | 剩余项 |
 | --- | --- | --- | --- | --- | --- | --- |
-| T001 | 注册、登录和受保护页面 | DONE | Q01—Q04 已确认；真实 MySQL 8.4.9 | [契约](docs/contracts/T001-account-slice.md) | [A1—A8 本地证据](docs/evidence/T001-2026-12-07.md) | 本切片无；用户验收和 G1 不计入 T001 |
-| T002 | 授权图片上传与持久预览 | TODO | T001、Q05 | [计划](DEVELOPMENT_PLAN.md#t002) | 无，未执行 | MySQL/MinIO、解码和隔离 |
+| T001 | 注册、登录和受保护页面 | DONE | Q01—Q04 已确认；真实 MySQL 8.4.9 | [契约](docs/contracts/T001-account-slice.md) | [A1—A8 本地证据](docs/evidence/T001-2026-12-07.md) | 本地验收无缺项；已只读确认 GitHub `master` 包含 `4be08c1` |
+| T002 | 授权图片上传与持久预览 | DONE | T001、Q05 | [计划](DEVELOPMENT_PLAN.md#t002) | [本地证据](docs/evidence/T002-2026-12-09.md) | 本地 T002 与 G1 验收通过；已建立独立提交并推送 `master`，不启动 T003 |
 | T003 | 显式模拟生成到舞台阅读 | TODO | T002、Q06 | [计划](DEVELOPMENT_PLAN.md#t003) | 无，未执行 | 队列、阶段、阅读器 |
 | T004 | 恢复、重生成、历史与完整删除 | TODO | T003、Q06/Q07 | [计划](DEVELOPMENT_PLAN.md#t004) | 无，未执行 | 重启/删除竞态/清理 |
 | T005 | 结构化规划、检查与局部修正 | TODO | T003、Q09 | [计划](DEVELOPMENT_PLAN.md#t005) | 无，未执行 | 状态与修正验证 |

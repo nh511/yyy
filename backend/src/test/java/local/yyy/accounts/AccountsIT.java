@@ -136,6 +136,47 @@ class AccountsIT {
         assertThat(write(LOGIN, a, PASS, null).statusCode()).isEqualTo(429);
     }
 
+    @Test void rejectsInvalidUploadsWithoutWritingMetadata() throws Exception {
+        String session = userSession(name());
+        long owner = read(get(ME, session)).at("/user/id").asLong();
+        String csrf = cookie(get("/api/auth/csrf", session), "XSRF-TOKEN");
+        String token = csrf.substring(csrf.indexOf('=') + 1);
+        var png = UploadCompensationIT.PNG;
+        assertThat(multipart(session + "; " + csrf, null, "image/png", png).statusCode()).isEqualTo(403);
+        assertThat(multipart(session + "; " + csrf, "wrong-token", "image/png", png).statusCode()).isEqualTo(403);
+        var rejected = java.util.List.of(
+            multipart(session + "; " + csrf, token, "image/png"),
+            multipart(session + "; " + csrf, token, "image/png", png, png),
+            multipart(session + "; " + csrf, token, "image/png", new byte[0]),
+            multipart(session + "; " + csrf, token, "image/png", new byte[] {1, 2, 3}),
+            multipart(session + "; " + csrf, token, "image/jpeg", png),
+            multipart(session + "; " + csrf, token, "image/png", new byte[(int) UploadService.MAX_BYTES + 1]));
+        for (var response : rejected) {
+            assertThat(response.statusCode()).isEqualTo(400);
+            assertThat(read(response).get("code").asText()).isEqualTo("INVALID_IMAGE");
+        }
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM uploads WHERE owner_user_id=?", Integer.class, owner)).isZero();
+    }
+
+    private HttpResponse<String> multipart(String cookies, String token, String mime, byte[]... files) throws Exception {
+        String boundary = "t002-" + UUID.randomUUID();
+        var body = new java.io.ByteArrayOutputStream();
+        for (var file : files) {
+            body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"synthetic\"\r\n"
+                + "Content-Type: " + mime + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            body.write(file);
+            body.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+        }
+        // Include a non-file part so the missing-file case is a valid multipart message.
+        if (files.length == 0) body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nvalue\r\n")
+            .getBytes(StandardCharsets.US_ASCII));
+        body.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.US_ASCII));
+        var request = HttpRequest.newBuilder(URI.create(base() + "/api/uploads")).timeout(Duration.ofSeconds(10))
+            .header("Content-Type", "multipart/form-data; boundary=" + boundary).header("Cookie", cookies);
+        if (token != null) request.header("X-XSRF-TOKEN", token);
+        return http.send(request.POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray())).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
     private String userSession(String name) throws Exception {
         assertThat(write(REGISTER, name, PASS, null).statusCode()).isEqualTo(201);
         var result = write(LOGIN, name, PASS, null);
